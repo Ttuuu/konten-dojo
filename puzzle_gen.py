@@ -182,27 +182,27 @@ class PuzzleBank:
         while True:
             job = None
             prefetch_key = None
+            enrich_target = None  # (prefetch_key, item_dict)
 
             with self._worker_cv:
-                while self._pause_bg > 0 or (
-                    not self._pending_jobs
-                    and (
-                        self._prefetch_target is None
-                        or len(self._next_ready.get(self._prefetch_target, [])) >= self._prefetch_depth
-                    )
-                ):
+                while True:
+                    if self._pause_bg == 0:
+                        if self._pending_jobs:
+                            job = self._pending_jobs.pop(0)
+                            self._running_id = job["puzzle_id"]
+                            break
+                        if self._prefetch_target is not None:
+                            q = self._next_ready.get(self._prefetch_target, [])
+                            if len(q) < self._prefetch_depth:
+                                prefetch_key = self._prefetch_target
+                                prefetch_gen = self._active_gen
+                                break
+                            pending_item = next((it for it in q if not it["analyzed"]), None)
+                            if pending_item is not None:
+                                enrich_target = (self._prefetch_target, pending_item)
+                                prefetch_gen = self._active_gen
+                                break
                     self._worker_cv.wait(timeout=3.0)
-
-                if self._pending_jobs and self._pause_bg == 0:
-                    job = self._pending_jobs.pop(0)
-                    self._running_id = job["puzzle_id"]
-                elif (
-                    self._pause_bg == 0
-                    and self._prefetch_target is not None
-                    and len(self._next_ready.get(self._prefetch_target, [])) < self._prefetch_depth
-                ):
-                    prefetch_key = self._prefetch_target
-                    prefetch_gen = self._active_gen
 
             if job is not None:
                 pid = job["puzzle_id"]
@@ -238,29 +238,51 @@ class PuzzleBank:
                     if built is None:
                         continue
                     pz_obj, job_meta = built
-                    str_res = self._run_analysis(job_meta, cancel_check=cancel_fn)
-                    if str_res is None:
-                        continue
-                    pz_obj["analysis"] = str_res
-                    pz_obj["analysis_status"] = "ready"
                     with self._worker_cv:
                         if not cancel_fn():
-                            self._store_analysis(pz_obj["puzzle_id"], "ready", str_res)
                             q = self._next_ready.setdefault(prefetch_key, [])
                             if len(q) < self._prefetch_depth:
-                                q.append(pz_obj)
-                            # Keep at most 3 recently used (stage, n_choices) buckets in memory
+                                q.append({"pz": pz_obj, "meta": job_meta, "analyzed": False})
                             while len(self._next_ready) > 3:
                                 oldest_k = next(k for k in self._next_ready if k != prefetch_key)
                                 self._next_ready.pop(oldest_k, None)
                             cnt = len(q)
                             mode_str = "自由切" if n_ch == 0 else f"{n_ch}选1"
                             print(
-                                f"[Mortal 预热] 下一题 ({self.SCENARIO_CN.get(st, st)}/{mode_str}) 已就绪 [{cnt}/{self._prefetch_depth}] ({time.time() - t0:.2f}s)",
+                                f"[Mortal 预热] 题面 ({self.SCENARIO_CN.get(st, st)}/{mode_str}) 已入队 [{cnt}/{self._prefetch_depth}] ({time.time() - t0:.2f}s)",
                                 flush=True,
                             )
                 except Exception as exc:
-                    print(f"[Mortal 预热] 失败: {exc}", flush=True)
+                    print(f"[Mortal 预热] 题面失败: {exc}", flush=True)
+                    time.sleep(0.5)
+                continue
+
+            if enrich_target is not None:
+                ekey, item = enrich_target
+                st, n_ch = ekey
+                def cancel_fn():
+                    return (self._active_gen != prefetch_gen or self._pause_bg > 0
+                            or bool(self._pending_jobs) or self._prefetch_target != ekey)
+                t0 = time.time()
+                try:
+                    str_res = self._run_analysis(item["meta"], cancel_check=cancel_fn)
+                    if str_res is None:
+                        continue
+                    with self._worker_cv:
+                        q = self._next_ready.get(ekey, [])
+                        if not cancel_fn() and item in q:
+                            pz_obj = item["pz"]
+                            pz_obj["analysis"] = str_res
+                            pz_obj["analysis_status"] = "ready"
+                            item["analyzed"] = True
+                            self._store_analysis(pz_obj["puzzle_id"], "ready", str_res)
+                            mode_str = "自由切" if n_ch == 0 else f"{n_ch}选1"
+                            print(
+                                f"[Mortal 预热] 推演 ({self.SCENARIO_CN.get(st, st)}/{mode_str}) 已就绪 ({time.time() - t0:.2f}s)",
+                                flush=True,
+                            )
+                except Exception as exc:
+                    print(f"[Mortal 预热] 推演失败: {exc}", flush=True)
                     time.sleep(0.5)
 
     @classmethod
@@ -1169,10 +1191,18 @@ class PuzzleBank:
             req_gen = self._active_gen
             ready_q = self._next_ready.get(key)
             if ready_q:
-                ready = ready_q.pop(0)
+                item = ready_q.pop(0)
                 self._prefetch_target = key
+                if item["analyzed"]:
+                    self._worker_cv.notify()
+                    return item["pz"]
+                pz_obj = item["pz"]
+                job_meta = item["meta"]
+                self._store_analysis(pz_obj["puzzle_id"], "computing")
+                job_meta["gen"] = req_gen
+                self._pending_jobs = [job_meta]
                 self._worker_cv.notify()
-                return ready
+                return pz_obj
             self._prefetch_target = key
 
         built = self._build_one_puzzle(

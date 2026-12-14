@@ -492,33 +492,40 @@ function getPickedOptionObj() {
 
 function puzzleDiffCard(target, pick, dt) {
   const aiBest = target.ranked?.[0];
-  if (!pzRevealed || !pick || aiBest?.mjai_type !== "dahai") return "";
+  if (!pzRevealed || !pick || aiBest?.mjai_type !== "dahai" || !aiBest.pai) return "";
   const match = o => o.action_idx === pick.action_idx;
   const pickedObj = target.ranked.find(match) || target.all_legal?.find(match) || pick;
-  if (pickedObj.mjai_type !== "dahai" || !aiBest.pai || !pickedObj.pai || pickedObj.pai === aiBest.pai) return "";
-  const tile = t => `<span class="pz-diff-tile">${tileHtmlForBoard(t.pai, dt, "xs")}×${t.rem}</span>`;
-  let html = "";
-  if (Array.isArray(aiBest.tiles) && Array.isArray(pickedObj.tiles)) {
-    const ai = new Set(aiBest.tiles.map(t => t.pai));
-    const user = new Set(pickedObj.tiles.map(t => t.pai));
-    const aiOnly = aiBest.tiles.filter(t => !user.has(t.pai));
-    const userOnly = pickedObj.tiles.filter(t => !ai.has(t.pai));
-    const shared = aiBest.tiles.filter(t => user.has(t.pai));
-    const sum = tiles => tiles.reduce((n, t) => n + t.rem, 0);
-    const delta = sum(aiBest.tiles) - sum(pickedObj.tiles);
-    const line = (side, label, tiles) => `<div class="pz-diff-line pz-diff-${side}"><span class="pz-diff-label">${label}</span>${tiles.map(tile).join("") || "无"}</div>`;
-    html += line("ai", "Mortal 独有", aiOnly) + line("user", "你的独有", userOnly);
-    html += `<div class="pz-diff-line" title="Mortal 进张减去你的进张">共同进张 ${sum(shared)} 枚 · 进张差 ${delta > 0 ? "+" : ""}${delta} 枚</div>`;
+  let cmpObj = null;
+  let cmpShort = "你";
+  if (pickedObj.mjai_type === "dahai" && pickedObj.pai && pickedObj.pai !== aiBest.pai) {
+    cmpObj = pickedObj;
+  } else if (pickedObj.action_idx === aiBest.action_idx) {
+    const runnerUp = target.ranked.find((o, idx) => idx > 0 && o.mjai_type === "dahai" && o.pai && o.pai !== aiBest.pai);
+    if (runnerUp) {
+      cmpObj = runnerUp;
+      cmpShort = "次选";
+    }
   }
-  if (aiBest.shanten === 1 && pickedObj.shanten === 1) {
-    const key = aiBest.pai + "|" + pickedObj.pai;
+  if (!cmpObj || !Array.isArray(aiBest.tiles) || !Array.isArray(cmpObj.tiles)) return "";
+
+  const aiSet = new Set(aiBest.tiles.map(t => t.pai));
+  const otherSet = new Set(cmpObj.tiles.map(t => t.pai));
+  const aiOnly = aiBest.tiles.filter(t => !otherSet.has(t.pai));
+  const otherOnly = cmpObj.tiles.filter(t => !aiSet.has(t.pai));
+  const shared = aiBest.tiles.filter(t => otherSet.has(t.pai));
+  const sum = tiles => tiles.reduce((n, t) => n + t.rem, 0);
+  const delta = sum(aiBest.tiles) - sum(cmpObj.tiles);
+
+  let tc = null;
+  if (aiBest.shanten === 1 && cmpObj.shanten === 1) {
+    const key = aiBest.pai + "|" + cmpObj.pai;
     const cache = target._diffCache ||= {};
     if (!Object.hasOwn(cache, key)) {
       cache[key] = null;
       fetch("/api/puzzle_explain_diff", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ board: target.board, ai_pai: aiBest.pai, user_pai: pickedObj.pai }),
+        body: JSON.stringify({ board: target.board, ai_pai: aiBest.pai, user_pai: cmpObj.pai }),
       }).then(res => {
         if (!res.ok) throw new Error(String(res.status));
         return res.json();
@@ -527,22 +534,50 @@ function puzzleDiffCard(target, pick, dt) {
         if (pzData === target && pzRevealed && getPickedOptionObj()?.action_idx === pick.action_idx) renderPuzzleAnswer();
       }).catch(err => console.error(err));
     }
-    const tc = cache[key]?.tenpai_compare;
-    if (tc) {
-      html += `<div class="pz-diff-summary">进听后最大待牌均值 · Mortal ${tc.ai_avg_waits}枚 / 你 ${tc.user_avg_waits}枚</div>`;
-      const gap = r => Math.abs(r.ai.wait_rem - r.user.wait_rem);
-      const rows = [...tc.rows].sort((a, b) => gap(b) - gap(a));
-      const expanded = !!target._diffExpanded;
-      const side = (cls, label, info) => `<div class="pz-diff-side pz-diff-${cls}">${label} 听 ${info.waits.map(p => tileHtmlForBoard(p, dt, "xs")).join("")} · ${info.wait_rem}枚${info.furiten ? '<span class="pz-diff-furiten">振听</span>' : ""}</div>`;
-      for (const r of expanded ? rows : rows.slice(0, 3)) {
-        html += `<div class="pz-diff-row"><div class="pz-diff-side">摸入 ${tile({ pai: r.draw_pai, rem: r.draw_rem })}</div>${side("ai", "Mortal", r.ai)}${side("user", "你", r.user)}</div>`;
-      }
-      if (rows.length > 3) {
-        html += `<button type="button" class="pz-diff-toggle" aria-expanded="${expanded}">${expanded ? "收起 ▴" : "展开全部 (" + rows.length + ") ▾"}</button>`;
+    tc = cache[key]?.tenpai_compare || null;
+  }
+
+  // Only show when there is an actual difference in effective tiles or 1-shanten tenpai waits
+  if (!aiOnly.length && !otherOnly.length && (!tc || tc.ai_avg_waits === tc.user_avg_waits)) return "";
+
+  const isOpen = !!target._diffOpen;
+  const deltaStr = delta === 0 ? "进张相同" : `进张 ${delta > 0 ? "+" : ""}${delta}枚`;
+  const waitStr = tc ? ` · 待牌 ${tc.ai_avg_waits} vs ${tc.user_avg_waits}枚` : "";
+  const barHtml = `<button type="button" class="pz-diff-bar" aria-expanded="${isOpen}">
+    <span class="pz-diff-bar-txt"><b>牌效对照</b> · ${aiBest.pai} vs ${cmpObj.pai} · ${deltaStr}${waitStr}</span>
+    <span class="pz-diff-bar-act">${isOpen ? "收起 ▴" : "展开 ▾"}</span>
+  </button>`;
+
+  if (!isOpen) return `<section class="pz-diff-card collapsed">${barHtml}</section>`;
+
+  const tile = t => `<span class="pz-diff-tile">${tileHtmlForBoard(t.pai, dt, "xs")}×${t.rem}</span>`;
+  let body = `<div class="pz-diff-cols">
+    <div class="pz-diff-col pz-diff-ai">
+      <div class="pz-diff-col-hd">Mortal(${aiBest.pai}) 独有 · ${sum(aiOnly)}枚</div>
+      <div class="pz-diff-tiles">${aiOnly.map(tile).join("") || '<span class="pz-diff-none">无</span>'}</div>
+    </div>
+    <div class="pz-diff-col pz-diff-user">
+      <div class="pz-diff-col-hd">${cmpShort}(${cmpObj.pai}) 独有 · ${sum(otherOnly)}枚</div>
+      <div class="pz-diff-tiles">${otherOnly.map(tile).join("") || '<span class="pz-diff-none">无</span>'}</div>
+    </div>
+  </div>`;
+
+  if (tc && Array.isArray(tc.rows)) {
+    // Only keep common draws where BOTH sides reach tenpai with DIFFERENT wait quality (zero redundant "未听" lines!)
+    const commonDiffRows = tc.rows.filter(r =>
+      r.ai && r.user && (r.ai.wait_rem !== r.user.wait_rem || r.ai.furiten !== r.user.furiten)
+    ).sort((a, b) => Math.abs(b.ai.wait_rem - b.user.wait_rem) - Math.abs(a.ai.wait_rem - a.user.wait_rem));
+
+    if (commonDiffRows.length) {
+      const side = (cls, label, info) =>
+        `<span class="pz-diff-side pz-diff-${cls}">${label} ${info.waits.map(p => tileHtmlForBoard(p, dt, "xs")).join("")}<b>${info.wait_rem}</b>${info.furiten ? '<span class="pz-diff-furiten">振</span>' : ""}</span>`;
+      body += `<div class="pz-diff-summary">共同摸入听牌差异（共 ${sum(shared)} 枚共同进张）</div>`;
+      for (const r of commonDiffRows.slice(0, 4)) {
+        body += `<div class="pz-diff-trow"><span class="pz-diff-draw">摸${tile({ pai: r.draw_pai, rem: r.draw_rem })}</span>${side("ai", "AI", r.ai)}${side("user", cmpShort, r.user)}</div>`;
       }
     }
   }
-  return html ? `<section class="pz-diff-card">${html}</section>` : "";
+  return `<section class="pz-diff-card">${barHtml}<div class="pz-diff-body">${body}</div></section>`;
 }
 
 function renderPuzzle() {
@@ -842,10 +877,11 @@ function renderPuzzleAnswer() {
             }
           }
         }
-        let chips = ukeTag;
+        let chips = "";
         if (an.is_fold) {
-          chips += `<span class="yaku-chip fold">弃和 / 兜牌</span>`;
+          chips = `<span class="yaku-chip fold">弃和 / 兜牌</span>`;
         } else {
+          chips = ukeTag;
           if (an.top_yaku?.length) {
             chips += an.top_yaku.map(y => `<span class="yaku-chip">${y.name} ${y.pct}%</span>`).join("");
           } else if (an.win_rate === 0 && (shVal === undefined || shVal >= 1)) {
@@ -902,9 +938,9 @@ function renderPuzzleAnswer() {
       html = note + html;
     }
     ansEl.innerHTML = puzzleDiffCard(pzData, pickedObj, dt) + html;
-    const toggle = ansEl.querySelector(".pz-diff-toggle");
-    if (toggle) toggle.onclick = () => {
-      pzData._diffExpanded = !pzData._diffExpanded;
+    const diffBar = ansEl.querySelector(".pz-diff-bar");
+    if (diffBar) diffBar.onclick = () => {
+      pzData._diffOpen = !pzData._diffOpen;
       renderPuzzleAnswer();
     };
   }
