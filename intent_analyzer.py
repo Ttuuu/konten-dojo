@@ -487,6 +487,15 @@ def _summarize_rollout_stats(
                 if pct >= 10:
                     top_yaku.append({"name": YAKU_CN[yid], "pct": pct})
 
+        st_sh = static_info.get(aidx, {}).get("shanten")
+        is_fold = (
+            n > 0
+            and win_rate < 6.0
+            and deal_in_rate <= 12.0
+            and riichi_rate < 15.0
+            and opt.get("mjai_type") != "reach"
+            and (st_sh is None or st_sh >= 1)
+        )
         entry = {
             "action_idx": aidx,
             "n_rollouts": n,
@@ -497,7 +506,7 @@ def _summarize_rollout_stats(
             "riichi_rate": riichi_rate,
             "call_rate": call_rate,
             "top_yaku": top_yaku,
-            "is_fold": False,
+            "is_fold": is_fold,
             "truncated": st["truncated"],
             "paired_n": paired_n,
             "paired_ev_diff": int(round(mean(diffs))) if paired_n >= 2 else None,

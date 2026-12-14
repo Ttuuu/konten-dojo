@@ -822,40 +822,41 @@ function renderPuzzleAnswer() {
         const ptsCls = ptsVal > 0 ? "m-pts" : "m-deal low";
         const ptsTxt = `<span title="去里宝/一发 + 满贯折算后的净胡牌打点参考">打点 <b class="${ptsCls}">${ptsVal}</b></span>`;
         let evTxt = "";
-        if (i > 0 && an.paired_n >= 2 && an.paired_ev_diff != null && an.paired_ev_ci95 != null) {
-          const diff = an.paired_ev_diff;
-          const ci = an.paired_ev_ci95;
-          const title = `${an.paired_n} 盘同世界配对 95% 置信区间`;
-          if (Math.abs(diff) < ci) {
-            evTxt = `<span title="${title}内">较一选 &lt;±${ci}</span>`;
-          } else {
-            const color = diff > 0 ? "#4ade80" : diff < 0 ? "#f87171" : "#cbd5e1";
-            evTxt = `<span title="${title}">较一选 <b style="color:${color}">${diff > 0 ? "+" : ""}${diff} (±${ci})</b></span>`;
-          }
-        } else if (an.robust_ev != null) {
+        if (an.robust_ev != null) {
           if (i === 0 || ai1Ev === null) {
             const evSign = an.robust_ev > 0 ? "+" : "";
             const evColor = an.robust_ev > 0 ? "#4ade80" : (an.robust_ev < 0 ? "#f87171" : "#cbd5e1");
             evTxt = `<span title="满贯软封顶折算后的局收支基准">收支 <b style="color:${evColor};">${evSign}${an.robust_ev}</b></span>`;
           } else {
-            const diff = an.robust_ev - ai1Ev;
-            const nRoll = an.n_rollouts || 40;
+            const usePaired = an.paired_n >= 2 && an.paired_ev_diff != null;
+            const diff = usePaired ? an.paired_ev_diff : (an.robust_ev - ai1Ev);
+            const nRoll = usePaired ? an.paired_n : (an.n_rollouts || 40);
             const evBand = nRoll >= 300 ? 200 : (nRoll >= 150 ? 350 : 500);
+            const ciHint = (usePaired && an.paired_ev_ci95 != null) ? `，同世界95%置信±${an.paired_ev_ci95}` : "";
             if (Math.abs(diff) < evBand) {
-              evTxt = `<span title="与 AI 一选的局收支差距在 ±${evBand} 点以内（${nRoll} 盘推演误差带内）">较一选 <b style="color:#cbd5e1;">&lt;±${evBand}</b></span>`;
+              evTxt = `<span title="与 AI 一选的局收支差距在 ±${evBand} 点以内（${nRoll} 盘推演${ciHint}）">较一选 <b style="color:#cbd5e1;">&lt;±${evBand}</b></span>`;
             } else {
               const dSign = diff > 0 ? "+" : "";
               const dColor = diff > 0 ? "#4ade80" : "#f87171";
-              evTxt = `<span title="相对 AI 一选的局收支差（超过 ±${evBand} 点误差带）">较一选 <b style="color:${dColor};">${dSign}${diff}</b></span>`;
+              evTxt = `<span title="相对 AI 一选的局收支差（${nRoll} 盘推演${ciHint}）">较一选 <b style="color:${dColor};">${dSign}${diff}</b></span>`;
             }
           }
         }
         let chips = ukeTag;
-        if (an.top_yaku?.length) {
-          chips += an.top_yaku.map(y => `<span class="yaku-chip">${y.name} ${y.pct}%</span>`).join("");
+        if (an.is_fold) {
+          chips += `<span class="yaku-chip fold">弃和 / 兜牌</span>`;
+        } else {
+          if (an.top_yaku?.length) {
+            chips += an.top_yaku.map(y => `<span class="yaku-chip">${y.name} ${y.pct}%</span>`).join("");
+          } else if (an.win_rate === 0 && (shVal === undefined || shVal >= 1)) {
+            chips += `<span class="yaku-chip fold">兜牌 / 过渡</span>`;
+          }
+          if (an.call_rate >= 25) {
+            chips += `<span class="yaku-chip call">副露 ${Math.round(an.call_rate)}%</span>`;
+          }
         }
-        if (an.call_rate >= 25) {
-          chips += `<span class="yaku-chip call">副露 ${Math.round(an.call_rate)}%</span>`;
+        if (an.n_rollouts > 0 && an.n_rollouts < sampleN) {
+          chips += `<span class="yaku-chip" title="弱项已提前收束，仅运行 ${an.n_rollouts} 盘（点击 500 盘精算可补满）">${an.n_rollouts}盘</span>`;
         }
         intentHtml = `<div class="intent-box">
           <div class="intent-metrics">
