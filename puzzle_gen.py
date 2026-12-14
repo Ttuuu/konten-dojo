@@ -4,6 +4,7 @@ import random
 import threading
 import time
 import uuid
+from concurrent.futures import CancelledError
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -76,6 +77,7 @@ class PuzzleBank:
         self._worker_started = False
         self._active_gen = 0
         self._pause_bg = 0
+        self._running_id: Optional[str] = None
         self._pending_jobs: List[dict] = []
         self._prefetch_target: Optional[Tuple[str, int]] = ("all", 4)
         self._next_ready: Dict[Tuple[str, int], List[dict]] = {}
@@ -85,11 +87,22 @@ class PuzzleBank:
         self._job_meta_order: List[str] = []
 
     def start_worker(self):
-        if self._worker_started:
-            return
-        self._worker_started = True
-        t = threading.Thread(target=self._worker_loop, name="puzzle-intent-worker", daemon=True)
-        t.start()
+        with self._worker_cv:
+            if self._worker_started:
+                return
+            t = threading.Thread(target=self._worker_loop, name="puzzle-intent-worker", daemon=True)
+            t.start()
+            self._worker_started = True
+
+    def _cancel_generation_locked(self):
+        """Invalidate queued and running jobs while holding _worker_cv."""
+        self._active_gen += 1
+        if self._running_id is not None:
+            self._store_analysis(self._running_id, "cancelled")
+            self._running_id = None
+        for job in self._pending_jobs:
+            self._store_analysis(job["puzzle_id"], "cancelled")
+        self._pending_jobs.clear()
 
     def _store_analysis(
         self,
@@ -182,35 +195,43 @@ class PuzzleBank:
 
                 if self._pending_jobs and self._pause_bg == 0:
                     job = self._pending_jobs.pop(0)
+                    self._running_id = job["puzzle_id"]
                 elif (
                     self._pause_bg == 0
                     and self._prefetch_target is not None
                     and len(self._next_ready.get(self._prefetch_target, [])) < self._prefetch_depth
                 ):
                     prefetch_key = self._prefetch_target
+                    prefetch_gen = self._active_gen
 
             if job is not None:
                 pid = job["puzzle_id"]
-                job_gen = job.get("gen")
-                cancel_fn = (lambda g=job_gen: self._active_gen != g) if job_gen is not None else None
-                t0 = time.time()
+                job_gen = job["gen"]
+
+                def publish(status, data=None, progress=None):
+                    with self._worker_cv:
+                        if job_gen != self._active_gen:
+                            return
+                        self._store_analysis(pid, status, data, progress)
+                        if status != "partial":
+                            self._running_id = None
+
                 try:
-                    on_part = lambda p_res, d_n, t_n, _pid=pid: self._store_analysis(_pid, "partial", p_res, progress=(d_n, t_n))
-                    str_res = self._run_analysis(job, cancel_check=cancel_fn, on_partial=on_part)
-                    if str_res is None:
-                        print(f"[Mortal 推演] 已切题，即时中止旧题 {pid} ({time.time() - t0:.2f}s)", flush=True)
-                    else:
-                        self._store_analysis(pid, "ready", str_res)
-                        n_r = job.get("n_rollouts", 40)
-                        print(f"[Mortal 推演] 当前题 {pid} 完成 ({time.time() - t0:.2f}s, {n_r}盘/项)", flush=True)
+                    str_res = self._run_analysis(
+                        job, cancel_check=lambda: self._active_gen != job_gen,
+                        on_partial=lambda data, done, total: publish("partial", data, (done, total)),
+                    )
+                    publish("cancelled" if str_res is None else "ready", str_res)
                 except Exception as exc:
                     print(f"[Mortal 推演] 当前题 {pid} 失败: {exc}", flush=True)
-                    self._store_analysis(pid, "error", {"error": str(exc)})
+                    publish("error", {"error": str(exc)})
                 continue
 
             if prefetch_key is not None:
                 st, n_ch = prefetch_key
-                cancel_fn = lambda k=prefetch_key: self._pause_bg > 0 or bool(self._pending_jobs) or self._prefetch_target != k
+                def cancel_fn():
+                    return (self._active_gen != prefetch_gen or self._pause_bg > 0
+                            or bool(self._pending_jobs) or self._prefetch_target != prefetch_key)
                 t0 = time.time()
                 try:
                     built = self._build_one_puzzle(st, n_ch, cancel_check=cancel_fn)
@@ -222,9 +243,9 @@ class PuzzleBank:
                         continue
                     pz_obj["analysis"] = str_res
                     pz_obj["analysis_status"] = "ready"
-                    self._store_analysis(pz_obj["puzzle_id"], "ready", str_res)
                     with self._worker_cv:
-                        if self._prefetch_target == prefetch_key:
+                        if not cancel_fn():
+                            self._store_analysis(pz_obj["puzzle_id"], "ready", str_res)
                             q = self._next_ready.setdefault(prefetch_key, [])
                             if len(q) < self._prefetch_depth:
                                 q.append(pz_obj)
@@ -546,17 +567,20 @@ class PuzzleBank:
                     len(active[ri]["env"].discards[p]) + 1 >= self.MIN_COLLECT_TURN
                     for ri, p, _, _ in batch_refs
                 )
-                batch_res = self.model.evaluate_batch(
-                    batch_items,
-                    cand_filter=(self._matches_any_window_np if any_past_early else None),
-                )
+                if not any_past_early:
+                    indices = self.model.evaluate_batch_indices(batch_items)
+                    for (ri, p, obs, legal), (idx, kan_idx) in zip(batch_refs, indices):
+                        step_actions[ri][p] = match_idx_to_legal(
+                            legal, idx, kan_idx, obs=obs, state=active[ri]["states"][p], actor=p
+                        )
+                    batch_res = []
+                else:
+                    batch_res = self.model.evaluate_batch(batch_items, cand_filter=self._matches_any_window_np)
                 for (ri, p, obs, legal), res in zip(batch_refs, batch_res):
                     r = active[ri]
                     step_actions[ri][p] = match_idx_to_legal(
                         legal, res["chosen_idx"], res["kan_tile_idx"], obs=obs, state=r["states"][p], actor=p
                     )
-                    if not any_past_early:
-                        continue
                     turn = max(1, int(r["states"][p].at_turn))
                     if turn < self.MIN_COLLECT_TURN or turn > 15:
                         continue
@@ -750,6 +774,39 @@ class PuzzleBank:
                     return c
         return None
 
+    def _build_options(
+        self, cands: List[dict], board: dict, max_q: float, uke_cache: Dict[str, dict],
+        vis_counts: List[int], actual_idx: Optional[int] = None,
+    ) -> List[dict]:
+        options = []
+        for rank, (c, rel_p) in enumerate(zip(cands, self._calc_rel_probs(cands)), 1):
+            m = c["mjai"]
+            mtype = m["type"]
+            pai = m.get("pai")
+            if mtype == "ankan" and not pai and m.get("consumed"):
+                pai = m["consumed"][0]
+            uke = {}
+            if mtype in ("dahai", "reach") and pai:
+                if pai not in uke_cache:
+                    uke_cache[pai] = compute_discard_ukeire(board, pai, include_tiles=True, visible=vis_counts)
+                uke = uke_cache[pai]
+            options.append({
+                "rank": rank,
+                "action_idx": c["idx"],
+                "label": c.get("label", ""),
+                "mjai_type": mtype,
+                "pai": pai,
+                "consumed": m.get("consumed", []),
+                "q": c["q"],
+                "rel_prob": rel_p,
+                "raw_prob": c.get("prob", 0.0),
+                "q_diff": round(c["q"] - max_q, 2),
+                "is_best": (max_q - c["q"]) <= Q_BEST_MAX,
+                "is_actual": actual_idx is not None and c["idx"] == actual_idx,
+                **uke,
+            })
+        return options
+
     def _finalize_puzzle_obj(
         self,
         *,
@@ -807,37 +864,12 @@ class PuzzleBank:
         actual_idx = actual_cand["idx"] if actual_cand is not None else None
         if actual_cand is not None and actual_cand["idx"] not in {c["idx"] for c in cands}:
             cands = cands + [actual_cand]
-        rel_probs = self._calc_rel_probs(cands)
         max_q = max(c["q"] for c in all_cands)
         n_rollouts = self._rollouts_for_choices(num_choices)
         vis_counts = count_visible_tiles(board)
-
-        def _build_opt(c: dict, rank_idx: int, rel_p: float) -> dict:
-            m = c["mjai"]
-            mtype = m.get("type")
-            pai = m.get("pai") if mtype in ("dahai", "reach", "pon", "chi", "daiminkan", "kakan") else (
-                m.get("consumed", [None])[0] if mtype == "ankan" else None
-            )
-            uke = compute_discard_ukeire(board, pai, visible=vis_counts) if (mtype in ("dahai", "reach") and pai) else {}
-            return {
-                "rank": rank_idx + 1,
-                "action_idx": c["idx"],
-                "label": c["label"],
-                "mjai_type": mtype,
-                "pai": pai,
-                "consumed": m.get("consumed", []),
-                "q": c["q"],
-                "rel_prob": rel_p,
-                "raw_prob": c["prob"],
-                "q_diff": round(c["q"] - max_q, 2),
-                "is_best": (max_q - c["q"]) <= Q_BEST_MAX,
-                "is_actual": (actual_idx is not None and c["idx"] == actual_idx),
-                **uke,
-            }
-
-        ranked = [_build_opt(c, idx_r, rp) for idx_r, (c, rp) in enumerate(zip(cands, rel_probs))]
-        all_rel_probs = self._calc_rel_probs(all_cands)
-        all_legal = [_build_opt(c, idx_r, rp) for idx_r, (c, rp) in enumerate(zip(all_cands, all_rel_probs))]
+        uke_cache: Dict[str, dict] = {}
+        ranked = self._build_options(cands, board, max_q, uke_cache, vis_counts, actual_idx)
+        all_legal = self._build_options(all_cands, board, max_q, uke_cache, vis_counts, actual_idx)
 
         hand_pos: Dict[str, int] = {}
         for idx_h, p in enumerate(board["human_hand"]):
@@ -968,19 +1000,20 @@ class PuzzleBank:
         job_meta: dict,
         prefetch_key: Optional[Tuple[str, int]] = None,
         background: bool = False,
+        req_gen: Optional[int] = None,
     ) -> dict:
-        self._store_analysis(pz_obj["puzzle_id"], "computing", None)
         with self._worker_cv:
-            if background:
-                job_meta["gen"] = self._active_gen
-                self._pending_jobs.append(job_meta)
-            else:
-                if prefetch_key is None:
-                    self._active_gen += 1
-                else:
+            if req_gen is not None and self._active_gen != req_gen:
+                pz_obj["analysis_status"] = "cancelled"
+                self._store_analysis(pz_obj["puzzle_id"], "cancelled")
+                return pz_obj
+            if not background:
+                if req_gen is None:
+                    self._cancel_generation_locked()
+                if prefetch_key is not None:
                     self._prefetch_target = prefetch_key
-                job_meta["gen"] = self._active_gen
-                self._pending_jobs = [job_meta]
+            self._store_analysis(pz_obj["puzzle_id"], "computing")
+            self._pending_jobs.append({**job_meta, "gen": self._active_gen})
             self._worker_cv.notify()
         return pz_obj
 
@@ -1049,8 +1082,7 @@ class PuzzleBank:
     def cancel_active_analysis(self) -> dict:
         """Immediately cancel any in-flight puzzle/deep rollout analysis."""
         with self._worker_cv:
-            self._active_gen += 1
-            self._pending_jobs = []
+            self._cancel_generation_locked()
             self._worker_cv.notify_all()
         return {"ok": True}
 
@@ -1096,18 +1128,10 @@ class PuzzleBank:
             else:
                 res = self.model.evaluate_state(states[pov_seat], pov_seat, "konten")
                 all_cands = res.get("candidates") or res["top"]
-                opts_to_run = [
-                    {
-                        "action_idx": i,
-                        "mjai_type": c.get("mjai_type"),
-                        "pai": c.get("pai"),
-                        "consumed": c.get("consumed", []),
-                        "label": c.get("label", ""),
-                        "q": c.get("q", 0.0),
-                        "q_diff": round(all_cands[0]["q"] - c["q"], 3),
-                    }
-                    for i, c in enumerate(all_cands[:4])
-                ]
+                expanded = self._expand_riichi_candidates(all_cands, env_snap, kyoku_events, pov_seat)
+                opts_to_run = self._build_options(
+                    expanded[:4], board, max(c["q"] for c in expanded), {}, count_visible_tiles(board)
+                )
         else:
             raise ValueError("缺少题目缓存或读档信息，无法启动深度推演")
 
@@ -1122,9 +1146,9 @@ class PuzzleBank:
             "n_rollouts": target_n,
             "force_all_options": True,
         }
-        self._store_analysis(analysis_id, "computing", None, progress=(0, target_n))
         with self._worker_cv:
-            self._active_gen += 1
+            self._cancel_generation_locked()
+            self._store_analysis(analysis_id, "computing", progress=(0, target_n))
             job_meta["gen"] = self._active_gen
             self._pending_jobs = [job_meta]
             self._worker_cv.notify()
@@ -1141,7 +1165,8 @@ class PuzzleBank:
         self.start_worker()
 
         with self._worker_cv:
-            self._active_gen += 1
+            self._cancel_generation_locked()
+            req_gen = self._active_gen
             ready_q = self._next_ready.get(key)
             if ready_q:
                 ready = ready_q.pop(0)
@@ -1150,18 +1175,22 @@ class PuzzleBank:
                 return ready
             self._prefetch_target = key
 
-        built = self._build_one_puzzle(stage, num_choices)
+        built = self._build_one_puzzle(
+            stage, num_choices, cancel_check=lambda g=req_gen: self._active_gen != g
+        )
         if built is None:
-            raise RuntimeError("未能生成足够有效选项的题目，请重试")
+            raise CancelledError("出题请求已取消")
         pz_obj, job_meta = built
-        return self._enqueue_analysis(pz_obj, job_meta, prefetch_key=key)
+        return self._enqueue_analysis(pz_obj, job_meta, prefetch_key=key, req_gen=req_gen)
 
 
 _bank: Optional[PuzzleBank] = None
+_bank_lock = threading.Lock()
 
 
 def get_puzzle_bank() -> PuzzleBank:
     global _bank
-    if _bank is None:
-        _bank = PuzzleBank()
-    return _bank
+    with _bank_lock:
+        if _bank is None:
+            _bank = PuzzleBank()
+        return _bank

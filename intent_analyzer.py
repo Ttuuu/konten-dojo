@@ -1,5 +1,7 @@
 import json
 import random
+from math import sqrt
+from statistics import mean, stdev
 from collections import Counter
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -144,6 +146,89 @@ def compute_discard_ukeire(
     if include_tiles:
         res["tiles"] = eff_tiles
     return res
+
+
+def compute_discard_comparison(
+    board: dict, ai_pai: str, user_pai: str, visible: Optional[List[int]] = None,
+) -> Dict[str, Any]:
+    """Compare effective draws and the best reachable waits without model inference."""
+    vis = count_visible_tiles(board) if visible is None else visible
+    hand = [_mjai_to_t34(p) for p in board["human_hand"]]
+    if len(hand) not in (2, 5, 8, 11, 14) or any(_mjai_to_t34(p) not in hand for p in (ai_pai, user_pai)):
+        raise ValueError("请提供可切牌的手牌及两张候选切牌")
+    ai = compute_discard_ukeire(board, ai_pai, include_tiles=True, visible=vis)
+    user = compute_discard_ukeire(board, user_pai, include_tiles=True, visible=vis)
+    a = {_mjai_to_t34(t["pai"]): t["rem"] for t in ai["tiles"]}
+    u = {_mjai_to_t34(t["pai"]): t["rem"] for t in user["tiles"]}
+    draws = a | u
+    result = {
+        "ai_pai": ai_pai, "user_pai": user_pai,
+        "ai_shanten": ai["shanten"], "user_shanten": user["shanten"],
+        "ai_ukeire": ai["ukeire"], "user_ukeire": user["ukeire"],
+        "ukeire_diff": ai["ukeire"] - user["ukeire"],
+        "tenpai_compare": None,
+    }
+    for key, kinds in (("ai_only", a.keys() - u.keys()), ("user_only", u.keys() - a.keys()),
+                       ("shared", a.keys() & u.keys())):
+        result[key] = [{"pai": TILE_NAMES_37[t], "rem": draws[t]} for t in sorted(kinds)]
+        result[key + "_total"] = sum(draws[t] for t in kinds)
+    if ai["shanten"] != 1 or user["shanten"] != 1:
+        return result
+
+    own_river_t34 = {_mjai_to_t34(d["pai"]) for d in board.get("discards", [[]])[0]}
+
+    def best_tenpai(after_draw: List[int], vis_after: List[int]) -> Optional[dict]:
+        best = None
+        best_key = None
+        for discard in sorted(set(after_draw)):
+            remaining = after_draw.copy()
+            remaining.remove(discard)
+            counts = [0] * 34
+            ids = []
+            for t in remaining:
+                ids.append(4 * t + counts[t])
+                counts[t] += 1
+            if riichienv.calculate_shanten(ids) != 0:
+                continue
+            # Exhausted waits still count for furiten.
+            waits = [w for w in range(34) if counts[w] < 4
+                     and riichienv.calculate_shanten(ids + [4 * w + counts[w]]) == -1]
+            wait_rem = sum(max(0, 4 - vis_after[w]) for w in waits)
+            furiten = any(w in own_river_t34 for w in waits)
+            key = (wait_rem, not furiten, len(waits))
+            if best_key is None or key > best_key:
+                best_key = key
+                best = {"discard": TILE_NAMES_37[discard], "waits": [TILE_NAMES_37[w] for w in waits],
+                        "wait_rem": wait_rem, "furiten": furiten}
+        return best
+
+    rows = []
+    weighted = {"ai": 0, "user": 0}
+    for draw in sorted(draws):
+        rem = draws[draw]
+        vis_after = vis.copy()
+        vis_after[draw] = min(4, vis[draw] + 1)
+        row = {"draw_pai": TILE_NAMES_37[draw], "draw_rem": rem, "ai": None, "user": None}
+        for side, pai, effective in (("ai", ai_pai, a), ("user", user_pai, u)):
+            if draw in effective:
+                tiles = hand.copy()
+                tiles.remove(_mjai_to_t34(pai))
+                best = best_tenpai(tiles + [draw], vis_after)
+                row[side] = best
+                if best:
+                    weighted[side] += rem * best["wait_rem"]
+        rows.append(row)
+
+    def impact(row: dict) -> int:
+        diff = (row["ai"] or {}).get("wait_rem", 0) - (row["user"] or {}).get("wait_rem", 0)
+        return abs(diff) * row["draw_rem"]
+
+    result["tenpai_compare"] = {
+        "ai_avg_waits": round(weighted["ai"] / ai["ukeire"], 1) if ai["ukeire"] else 0.0,
+        "user_avg_waits": round(weighted["user"] / user["ukeire"], 1) if user["ukeire"] else 0.0,
+        "rows": sorted(rows, key=impact, reverse=True),
+    }
+    return result
 
 
 def _serialize_events_by_seat(kyoku_events: List[dict]) -> List[List[str]]:
@@ -352,22 +437,16 @@ def _extract_win_yaku_and_bare_pts(
     return [], fallback_pts
 
 
+def _soft_winsorize(delta: int, is_oya: bool) -> float:
+    cap = 12000.0 if is_oya else 8000.0
+    bounded = max(-cap, min(cap, delta))
+    return bounded + (delta - bounded) * 0.3
+
+
 def _soft_winsorized_mean(values: List[int], is_oya: bool) -> int:
-    """Scheme 2: Soft-Winsorized mean compressing extreme swings beyond Mangan
-    (±12000 oya, ±8000 ko) by 0.3x so rare Baiman/Yakuman flukes don't skew estimates.
-    """
     if not values:
         return 0
-    cap = 12000.0 if is_oya else 8000.0
-    total = 0.0
-    for d in values:
-        if d > cap:
-            total += cap + (d - cap) * 0.3
-        elif d < -cap:
-            total += -cap + (d + cap) * 0.3
-        else:
-            total += float(d)
-    return int(round(total / len(values)))
+    return int(round(sum(_soft_winsorize(v, is_oya) for v in values) / len(values)))
 
 
 def _summarize_rollout_stats(
@@ -377,17 +456,24 @@ def _summarize_rollout_stats(
     is_oya: bool,
 ) -> Dict[int, Dict[str, Any]]:
     out: Dict[int, Dict[str, Any]] = {}
+    if not ranked_options:
+        return out
+    baseline_idx = ranked_options[0]["action_idx"]
+    baseline = stats[baseline_idx]["world_winsor_deltas"]
     for opt in ranked_options:
         aidx = opt["action_idx"]
         st = stats[aidx]
-        n = max(1, st["n"])
+        n = st["n"]
         wins = st["wins"]
-        win_rate = round(100.0 * wins / n, 1)
-        deal_in_rate = round(100.0 * st["deal_ins"] / n, 1)
-        robust_win_pts = _soft_winsorized_mean(st["win_pts_list"], is_oya) if st["win_pts_list"] else 0
-        robust_ev = _soft_winsorized_mean(st["round_deltas"], is_oya)
-        riichi_rate = round(100.0 * st["riichis"] / n, 1)
-        call_rate = round(100.0 * st["calls"] / n, 1)
+        win_rate = round(100.0 * wins / n, 1) if n else 0.0
+        deal_in_rate = round(100.0 * st["deal_ins"] / n, 1) if n else 0.0
+        robust_win_pts = _soft_winsorized_mean(st["win_pts_list"], is_oya)
+        worlds = st["world_winsor_deltas"]
+        robust_ev = int(round(sum(worlds.values()) / n)) if n else 0
+        riichi_rate = round(100.0 * st["riichis"] / n, 1) if n else 0.0
+        call_rate = round(100.0 * st["calls"] / n, 1) if n else 0.0
+        diffs = [worlds[r] - baseline[r] for r in worlds.keys() & baseline.keys()] if aidx != baseline_idx else []
+        paired_n = len(diffs)
 
         top_yaku = []
         if wins > 0 and st["yaku_cnt"]:
@@ -411,7 +497,11 @@ def _summarize_rollout_stats(
             "riichi_rate": riichi_rate,
             "call_rate": call_rate,
             "top_yaku": top_yaku,
-            "is_fold": win_rate < 6.0 and deal_in_rate <= 12.0,
+            "is_fold": False,
+            "truncated": st["truncated"],
+            "paired_n": paired_n,
+            "paired_ev_diff": int(round(mean(diffs))) if paired_n >= 2 else None,
+            "paired_ev_ci95": int(round(1.96 * stdev(diffs) / sqrt(paired_n))) if paired_n >= 2 else None,
         }
         entry.update(static_info.get(aidx, {}))
         out[aidx] = entry
@@ -439,10 +529,16 @@ def analyze_puzzle_options(
 
     # 1) Exact 0ms static ukeire for discard options
     static_info: Dict[int, dict] = {}
+    vis = None
     for opt in ranked_options:
         aidx = opt["action_idx"]
         if opt.get("mjai_type") in ("dahai", "reach") and opt.get("pai"):
-            static_info[aidx] = compute_discard_ukeire(board, opt["pai"])
+            if "shanten" in opt and "ukeire" in opt:
+                static_info[aidx] = {k: opt[k] for k in ("shanten", "ukeire", "ukeire_kinds", "tiles") if k in opt}
+            else:
+                if vis is None:
+                    vis = count_visible_tiles(board)
+                static_info[aidx] = compute_discard_ukeire(board, opt["pai"], visible=vis)
         else:
             static_info[aidx] = {}
 
@@ -451,25 +547,31 @@ def analyze_puzzle_options(
     stats: Dict[int, dict] = {}
     for opt in ranked_options:
         aidx = opt["action_idx"]
+        world_winsor_deltas: Dict[int, float] = {}
         stats[aidx] = {
             "n": 0,
             "wins": 0,
             "deal_ins": 0,
             "win_pts_list": [],
-            "round_deltas": [],
+            "truncated": 0,
+            "world_winsor_deltas": world_winsor_deltas,
             "riichis": 0,
             "calls": 0,
             "yaku_cnt": Counter(),
         }
 
-    # Minimalist same-shanten perturbed worlds + shuffled remaining wall (CRN across all options)
-    # Use progressive 2-stage chunks when on_partial is provided so UI renders in ~0.8s!
+    # Weak options participate only in the first chunk, including during prefetch.
+    deep_opt_idxs = {
+        opt["action_idx"] for oi, opt in enumerate(ranked_options)
+        if force_all_options or oi < 2 or abs(float(opt.get("q_diff", 0.0) or 0.0)) < 2.0
+    }
+    has_weak = any(o["action_idx"] not in deep_opt_idxs for o in ranked_options)
     chunk_cap = model.hw_profile["rollout_chunk_cap"]
     if chunk_cap <= 0:
         if on_partial is not None and n_rollouts > 120:
             step_r = 100
             chunk_ranges = [(s, min(n_rollouts, s + step_r)) for s in range(0, n_rollouts, step_r)]
-        elif on_partial is not None and n_rollouts > 24:
+        elif n_rollouts > 24 and (on_partial is not None or has_weak):
             chunk_ranges = [(0, 20), (20, n_rollouts)]
         else:
             chunk_ranges = [(0, n_rollouts)]
@@ -477,13 +579,6 @@ def analyze_puzzle_options(
         cs = max(10, min(20, chunk_cap // max(1, len(ranked_options))))
         chunk_ranges = [(s, min(n_rollouts, s + cs)) for s in range(0, n_rollouts, cs)]
     max_ticks = 95
-
-    # Clearly inferior options (q_diff >= 2.0, never top 2) only need the first chunk (~16 rollouts),
-    # unless force_all_options is enabled (explicit deep rollout).
-    deep_opt_idxs = set()
-    for oi, opt in enumerate(ranked_options):
-        if force_all_options or oi < 2 or float(opt.get("q_diff", 0.0) or 0.0) < 2.0:
-            deep_opt_idxs.add(opt["action_idx"])
 
     for chunk_idx, (start_r, end_r) in enumerate(chunk_ranges):
         if cancel_check is not None and cancel_check():
@@ -512,6 +607,14 @@ def analyze_puzzle_options(
                 defer_seats = {p for p, ob in obs_map.items() if p != pov_seat and len(ob.legal_actions()) > 1}
                 g_states = _build_states_from_serialized(world_ev_strs, defer_last_seats=defer_seats or None)
                 forced_mjai = _opt_to_mjai(opt, g_states[pov_seat], pov_seat)
+                if forced_mjai["type"] != opt.get("mjai_type"):
+                    continue
+                if forced_mjai["type"] == "hora":
+                    # The observation disambiguates wins even if quick_eval has no mask.
+                    if any(a.action_type == riichienv.ActionType.TSUMO for a in obs_map[pov_seat].legal_actions()):
+                        forced_mjai["target"] = pov_seat
+                    else:
+                        forced_mjai["target"] = getattr(g_states[pov_seat], "last_discard_actor", None)
                 forced_mjai_2 = None
                 if opt.get("mjai_type") == "reach" and opt.get("pai"):
                     rpai = opt["pai"]
@@ -522,6 +625,7 @@ def analyze_puzzle_options(
                         "tsumogiri": (g_states[pov_seat].last_self_tsumo() == rpai),
                     }
                 out_g.append({
+                    "world": r,
                     "opt_idx": opt["action_idx"],
                     "env": g_env,
                     "obs_map": obs_map,
@@ -556,17 +660,28 @@ def analyze_puzzle_options(
 
             for gi, g in enumerate(active):
                 obs_map = g["obs_map"]
+                forced = g["forced_mjai"] if tick == 0 else g["forced_mjai_2"]
+                if forced is not None:
+                    obs = obs_map.get(pov_seat)
+                    try:
+                        act = match_mjai_to_legal(obs, forced) if obs is not None else None
+                    except (ValueError, LookupError, StopIteration):
+                        act = None
+                    expected = _FORCED_TYPES.get(forced["type"])
+                    if forced["type"] == "hora":
+                        expected = (riichienv.ActionType.TSUMO if forced["target"] == pov_seat
+                                    else riichienv.ActionType.RON)
+                    if act is None or expected is None or act.action_type != expected:
+                        g["done"] = True
+                        continue
+                    step_actions[gi][pov_seat] = act
+                    if tick:
+                        g["forced_mjai_2"] = None
                 for p, obs in obs_map.items():
                     evs = list(obs.new_events()) if tick > 0 else []
-
-                    if tick == 0 and p == pov_seat and g["forced_mjai"] is not None:
-                        step_actions[gi][p] = match_mjai_to_legal(obs, g["forced_mjai"])
-                        continue
-                    if tick == 1 and p == pov_seat and g.get("forced_mjai_2") is not None:
+                    if p == pov_seat and forced is not None:
                         if evs:
                             g["states"][p].update_events(evs, encode_last=False)
-                        step_actions[gi][p] = match_mjai_to_legal(obs, g["forced_mjai_2"])
-                        g["forced_mjai_2"] = None
                         continue
 
                     legal = obs.legal_actions()
@@ -592,6 +707,8 @@ def analyze_puzzle_options(
                     step_actions[gi][p] = match_idx_to_legal(legal, chosen_idx, kan_tile_idx, obs=obs, state=st_obj, actor=actor)
 
             for gi, g in enumerate(active):
+                if g["done"]:
+                    continue
                 env = g["env"]
                 acts = step_actions[gi]
                 pov_act = acts.get(pov_seat)
@@ -671,7 +788,8 @@ def analyze_puzzle_options(
                 if pov_dealt_in:
                     st["deal_ins"] += 1
                 st["n"] += 1
-                st["round_deltas"].append(int(env.scores()[pov_seat]) - g["init_score"])
+                delta = int(env.scores()[pov_seat]) - g["init_score"]
+                st["world_winsor_deltas"][g["world"]] = _soft_winsorize(delta, is_oya)
                 if pov_riichi and not g["init_riichi"]:
                     st["riichis"] += 1
                 if pov_called and g["init_calls"] == 0:
@@ -680,9 +798,7 @@ def analyze_puzzle_options(
         # Count any rare unfinished games cleanly
         for g in games:
             if not g["done"]:
-                st = stats[g["opt_idx"]]
-                st["n"] += 1
-                st["round_deltas"].append(int(g["env"].scores()[pov_seat]) - g["init_score"])
+                stats[g["opt_idx"]]["truncated"] += 1
 
         # Emit progressive partial result right after first chunk!
         if on_partial is not None and end_r < n_rollouts:
@@ -692,8 +808,31 @@ def analyze_puzzle_options(
     return _summarize_rollout_stats(ranked_options, stats, static_info, is_oya)
 
 
+_FORCED_TYPES = {
+    "dahai": riichienv.ActionType.DISCARD,
+    "reach": riichienv.ActionType.RIICHI,
+    "pon": riichienv.ActionType.PON,
+    "chi": riichienv.ActionType.CHI,
+    "daiminkan": riichienv.ActionType.DAIMINKAN,
+    "ankan": riichienv.ActionType.ANKAN,
+    "kakan": riichienv.ActionType.KAKAN,
+    "ryukyoku": riichienv.ActionType.KYUSHU_KYUHAI,
+    "none": riichienv.ActionType.PASS,
+}
+
+
 def _opt_to_mjai(opt: dict, state, actor: int) -> dict:
     mtype = opt.get("mjai_type")
+    if mtype == "hora":
+        target = getattr(state, "last_discard_actor", None)
+        hand = getattr(getattr(state, "_rs", None), "tehai", None)
+        if hand is not None:
+            size = sum(hand) if len(hand) == 34 else len(hand)
+            is_tsumo = size % 3 == 2
+        else:
+            mask = getattr(state, "cached_mask", None)
+            is_tsumo = bool(mask[45]) if mask is not None and len(mask) > 45 else target is None
+        return {"type": "hora", "actor": actor, "target": actor if is_tsumo else target}
     if mtype == "dahai":
         pai = opt["pai"]
         tsumogiri = (state.last_self_tsumo() == pai)

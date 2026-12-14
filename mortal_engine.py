@@ -3,7 +3,8 @@ import os
 import random
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from queue import LifoQueue
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -565,9 +566,12 @@ def action_idx_to_mjai(
 # ---------------------------------------------------------------------------
 # Pure Mortal-S42 (v4) High-Performance Inference Engine
 # ---------------------------------------------------------------------------
+_instance_lock = threading.Lock()
+
+
 class MortalModel:
     _instance = None
-    _CUDA_GRAPH_BUCKETS = (1, 32, 96, 192)
+    _CUDA_GRAPH_BUCKETS = (1, 16, 32, 64, 96, 192)
 
     def __init__(self, weights_path: str = WEIGHTS_PATH):
         env_dev = os.environ.get("MORTAL_DEVICE", "").strip().lower()
@@ -582,13 +586,20 @@ class MortalModel:
 
         self.is_cuda = self.device.type == "cuda"
         self._infer_lock = threading.Lock()
+        self._staging = LifoQueue(maxsize=2)
+        cap = self._CUDA_GRAPH_BUCKETS[-1]
+        for _ in range(self._staging.maxsize):
+            self._staging.put((
+                torch.empty((cap, OBS_CHANNELS, OBS_WIDTH), dtype=torch.float32, pin_memory=self.is_cuda),
+                torch.empty((cap, ACTION_SPACE), dtype=torch.bool, pin_memory=self.is_cuda),
+            ))
         self._cuda_graphs: Dict[int, Dict[str, Any]] = {}
         self._graph_amp = False
         self.version = 4
         self.tag = "Mortal-S42"
 
         n_cpu = os.cpu_count() or 4
-        self._enc_workers = min(12, max(4, n_cpu // 2)) if n_cpu >= 8 else max(2, n_cpu)
+        self._enc_workers = min(12, max(4, n_cpu // 2)) if n_cpu >= 8 else max(4, n_cpu)
         self._encode_pool = ThreadPoolExecutor(max_workers=self._enc_workers, thread_name_prefix="s42-enc")
 
         # Hardware-adaptive batch/prefetch profile
@@ -674,8 +685,6 @@ class MortalModel:
                         s.wait_stream(torch.cuda.current_stream(self.device))
                         static_obs = torch.zeros((cap, OBS_CHANNELS, OBS_WIDTH), dtype=torch.float32, device=self.device)
                         static_mask = torch.ones((cap, ACTION_SPACE), dtype=torch.bool, device=self.device)
-                        host_obs = torch.zeros((cap, OBS_CHANNELS, OBS_WIDTH), dtype=torch.float32, pin_memory=True)
-                        host_mask = torch.ones((cap, ACTION_SPACE), dtype=torch.bool, pin_memory=True)
 
                         with torch.cuda.stream(s):
                             for _ in range(2):
@@ -691,10 +700,6 @@ class MortalModel:
                             "obs": static_obs,
                             "mask": static_mask,
                             "q": static_q,
-                            "host_obs": host_obs,
-                            "host_mask": host_mask,
-                            "host_obs_np": host_obs.numpy(),
-                            "host_mask_np": host_mask.numpy(),
                         }
                         torch.cuda.synchronize(self.device)
                     finally:
@@ -713,37 +718,41 @@ class MortalModel:
     def _can_use_graphs(self) -> bool:
         return bool(self.is_cuda and self._cuda_graphs and self.use_amp == self._graph_amp)
 
-    def _run_graph_chunk(self, obs_np: np.ndarray, mask_np: np.ndarray) -> Tensor:
-        n = obs_np.shape[0]
-        cap = next(c for c in self._CUDA_GRAPH_BUCKETS if c >= n)
-        entry = self._cuda_graphs[cap]
-        entry["host_obs_np"][:n] = obs_np
-        entry["host_mask_np"][:n] = mask_np
-        entry["obs"][:n].copy_(entry["host_obs"][:n], non_blocking=True)
-        entry["mask"][:n].copy_(entry["host_mask"][:n], non_blocking=True)
-        entry["graph"].replay()
-        return entry["q"][:n].cpu()
+    def _submit_chunk(self, obs: Tensor, mask: Tensor) -> Tensor:
+        """The blocking result copy completes both transfers before staging reuse."""
+        with self._infer_lock, torch.inference_mode():
+            try:
+                if self._can_use_graphs():
+                    n = len(obs)
+                    cap = next(c for c in self._CUDA_GRAPH_BUCKETS if c >= n)
+                    entry = self._cuda_graphs[cap]
+                    entry["obs"][:n].copy_(obs, non_blocking=True)
+                    entry["mask"][:n].copy_(mask, non_blocking=True)
+                    entry["graph"].replay()
+                    return entry["q"][:n].cpu()
+                if self.is_cuda:
+                    obs = obs.to(self.device, non_blocking=True)
+                    mask = mask.to(self.device, non_blocking=True)
+                return self._forward_module(obs, mask).cpu()
+            except BaseException:
+                if self.is_cuda:
+                    torch.cuda.current_stream(self.device).synchronize()
+                raise
+
+    def forward_obs_batch(self, obs_np: np.ndarray, mask_np: np.ndarray) -> Tensor:
+        """Return CPU Q values in input order for pre-encoded observations."""
+        cap = self._CUDA_GRAPH_BUCKETS[-1]
+        parts = []
+        for i in range(0, len(obs_np), cap):
+            obs = torch.from_numpy(np.ascontiguousarray(obs_np[i:i + cap], dtype=np.float32))
+            mask = torch.from_numpy(np.ascontiguousarray(mask_np[i:i + cap], dtype=np.bool_))
+            parts.append(self._submit_chunk(obs, mask))
+        if not parts:
+            return torch.empty((0, ACTION_SPACE), dtype=torch.float32)
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
 
     def _forward_q_cpu(self, obs_np: np.ndarray, mask_np: np.ndarray) -> Tensor:
-        with self._infer_lock, torch.inference_mode():
-            if self._can_use_graphs():
-                n = obs_np.shape[0]
-                max_cap = self._CUDA_GRAPH_BUCKETS[-1]
-                if n <= max_cap:
-                    return self._run_graph_chunk(obs_np, mask_np)
-                parts = [
-                    self._run_graph_chunk(obs_np[i:i + max_cap], mask_np[i:i + max_cap])
-                    for i in range(0, n, max_cap)
-                ]
-                return torch.cat(parts, dim=0)
-
-            obs_t = torch.from_numpy(np.ascontiguousarray(obs_np, dtype=np.float32))
-            mask_t = torch.from_numpy(np.ascontiguousarray(mask_np, dtype=np.bool_))
-            if self.is_cuda:
-                obs_t = obs_t.to(self.device, non_blocking=True)
-                mask_t = mask_t.to(self.device, non_blocking=True)
-                return self._forward_module(obs_t, mask_t).cpu()
-            return self._forward_module(obs_t, mask_t)
+        return self.forward_obs_batch(obs_np, mask_np)
 
     def _parallel_encode_into(
         self,
@@ -765,35 +774,43 @@ class MortalModel:
                     # Safety fallback if Rust quick-eval skipped a forced 1-move turn
                     dst_obs[idx].fill(0.0)
                     dst_mask[idx].fill(False)
+                if not dst_mask[idx].any():
                     dst_mask[idx, 45] = True
 
         if n >= 4:
             k = min(self._enc_workers, n)
             chunks = [range(i, n, k) for i in range(k)]
-            list(self._encode_pool.map(_work, chunks))
+            futures = []
+            try:
+                for chunk in chunks:
+                    futures.append(self._encode_pool.submit(_work, chunk))
+            finally:
+                # Even a partial submission or a failed worker must drain before reuse.
+                wait(futures)
+            for future in futures:
+                future.result()
         else:
             _work(range(n))
 
     def _encode_and_forward(self, states: List[V4PlayerState]) -> Tuple[Tensor, np.ndarray]:
-        """Parallel Rust v4 encoding + zero-intermediate-copy pinned CUDA Graph inference."""
-        n = len(states)
-        if self._can_use_graphs() and n <= self._CUDA_GRAPH_BUCKETS[-1]:
-            cap = next(c for c in self._CUDA_GRAPH_BUCKETS if c >= n)
-            with self._infer_lock, torch.inference_mode():
-                entry = self._cuda_graphs[cap]
-                h_obs = entry["host_obs_np"]
-                h_mask = entry["host_mask_np"]
-                self._parallel_encode_into(states, h_obs, h_mask)
-                mask_copy = h_mask[:n].copy()
-                entry["obs"][:n].copy_(entry["host_obs"][:n], non_blocking=True)
-                entry["mask"][:n].copy_(entry["host_mask"][:n], non_blocking=True)
-                entry["graph"].replay()
-                return entry["q"][:n].cpu(), mask_copy
-
-        obs_np = np.empty((n, OBS_CHANNELS, OBS_WIDTH), dtype=np.float32)
-        mask_np = np.empty((n, ACTION_SPACE), dtype=np.bool_)
-        self._parallel_encode_into(states, obs_np, mask_np)
-        return self._forward_q_cpu(obs_np, mask_np), mask_np
+        cap = self._CUDA_GRAPH_BUCKETS[-1]
+        masks = np.empty((len(states), ACTION_SPACE), dtype=np.bool_)
+        parts = []
+        if not states:
+            return torch.empty((0, ACTION_SPACE), dtype=torch.float32), masks
+        buf = self._staging.get()
+        try:
+            obs, mask = buf
+            buf_obs, buf_mask = obs.numpy(), mask.numpy()
+            for i in range(0, len(states), cap):
+                chunk = states[i:i + cap]
+                n = len(chunk)
+                self._parallel_encode_into(chunk, buf_obs, buf_mask)
+                masks[i:i + n] = buf_mask[:n]
+                parts.append(self._submit_chunk(obs[:n], mask[:n]))
+        finally:
+            self._staging.put(buf)
+        return (parts[0] if len(parts) == 1 else torch.cat(parts)), masks
 
     def _sample_action_idx(
         self,
@@ -851,7 +868,9 @@ class MortalModel:
     @classmethod
     def get(cls) -> "MortalModel":
         if cls._instance is None:
-            cls._instance = cls()
+            with _instance_lock:
+                if cls._instance is None:
+                    cls._instance = cls()
         return cls._instance
 
     def evaluate_state(self, state: V4PlayerState, actor: int, difficulty: str = "konten") -> Dict[str, Any]:
@@ -872,6 +891,7 @@ class MortalModel:
         return {
             "chosen_idx": chosen_idx,
             "greedy_idx": greedy_idx,
+            "kan_tile_idx": kan_tile_idx,
             "best_q": float(q_list[greedy_idx]),
             "chosen_q": float(q_list[chosen_idx]),
             "q_all": q_list,
@@ -888,14 +908,14 @@ class MortalModel:
         q_cpu, mask_np = self._encode_and_forward(states)
         mask_cpu = torch.as_tensor(mask_np, dtype=torch.bool)
         greedy_all = q_cpu.argmax(dim=-1).tolist()
-        chosen_all = []
-        num_legal_all = []
+        chosen_all = greedy_all.copy()
+        num_legal_all = mask_np.sum(axis=1).tolist()
         for i, (_, _, difficulty) in enumerate(items):
-            greedy_idx = int(greedy_all[i])
-            num_legal = int(mask_np[i].sum())
-            chosen_idx = self._sample_action_idx(q_cpu[i], mask_cpu[i], greedy_idx, num_legal, difficulty)
-            chosen_all.append(chosen_idx)
-            num_legal_all.append(num_legal)
+            preset = DIFFICULTY_PRESETS.get(difficulty, DIFFICULTY_PRESETS["konten"])
+            eps = preset["epsilon"]
+            if eps > 0 and greedy_all[i] != 43 and num_legal_all[i] > 1 and random.random() < eps:
+                logits = (q_cpu[i] / preset["temp"]).masked_fill(~mask_cpu[i], -torch.inf)
+                chosen_all[i] = _sample_top_p(logits.unsqueeze(0), preset["top_p"])
         return q_cpu, mask_cpu, mask_np, greedy_all, chosen_all, num_legal_all
 
     def evaluate_batch_indices(self, items: List[tuple]) -> List[Tuple[int, Optional[int]]]:

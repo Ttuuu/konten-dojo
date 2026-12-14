@@ -25,6 +25,7 @@ import re
 import sys
 import urllib.parse
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -49,6 +50,8 @@ from mortal_engine import (
     TILE_NAMES_37,
     V4PlayerState,
     action_idx_to_label,
+    action_idx_to_mjai,
+    mjai_to_label,
     mjai_to_deaka,
     tile136_to_mjai,
 )
@@ -89,7 +92,7 @@ def tenhou_int_to_mjai(n: int) -> str:
     z_names = ["E", "S", "W", "N", "P", "F", "C"]
     if 41 <= n <= 47:
         return z_names[n - 41]
-    return "E"
+    raise ValueError(f"未知天凤牌编码: {n}")
 
 
 def mjai_to_idx37(t: str) -> int:
@@ -338,7 +341,6 @@ def _convert_majsoul(data: dict) -> dict:
             "hora_info": hora_info,
             "paishan": ps_str,
             "round_wind": chang,
-            "oya": oya,
             "honba": ben,
             "kyotaku": liqibang,
             "events": mjai_evs,
@@ -409,7 +411,7 @@ def _convert_tenhou_xml(raw_bytes: bytes) -> dict:
     final_scores = [25000, 25000, 25000, 25000]
     cur_rd = None
     ridx = 0
-    last_draw = [None, None, None, None]
+    last_drawn_tid = [None] * 4
 
     for elem in root:
         tag = elem.tag
@@ -432,6 +434,9 @@ def _convert_tenhou_xml(raw_bytes: bytes) -> dict:
                 "ju": ju,
                 "ben": ben,
                 "liqibang": liqibang,
+                "round_wind": chang,
+                "honba": ben,
+                "kyotaku": liqibang,
                 "oya": oya,
                 "scores_start": scores_start,
                 "dora_markers": [dora_m],
@@ -450,22 +455,23 @@ def _convert_tenhou_xml(raw_bytes: bytes) -> dict:
                     "tehais": tehais,
                 }],
             }
-            last_draw = [None, None, None, None]
+            last_drawn_tid = [None] * 4
 
         elif cur_rd is None:
             continue
 
         elif len(tag) >= 2 and tag[0] in "TUVW" and tag[1:].isdigit():
             s = "TUVW".index(tag[0])
-            pai = tile136_to_mjai(int(tag[1:]))
-            last_draw[s] = pai
+            last_drawn_tid[s] = int(tag[1:])
+            pai = tile136_to_mjai(last_drawn_tid[s])
             cur_rd["events"].append({"type": "tsumo", "actor": s, "pai": pai})
 
         elif len(tag) >= 2 and tag[0] in "DEFG" and tag[1:].isdigit():
             s = "DEFG".index(tag[0])
-            pai = tile136_to_mjai(int(tag[1:]))
-            tsumogiri = (pai == last_draw[s])
-            last_draw[s] = None
+            tid = int(tag[1:])
+            tsumogiri = (tid == last_drawn_tid[s])
+            last_drawn_tid[s] = None
+            pai = tile136_to_mjai(tid)
             cur_rd["events"].append({"type": "dahai", "actor": s, "pai": pai, "tsumogiri": tsumogiri})
 
         elif tag == "N":
@@ -579,26 +585,17 @@ def _convert_tenhou_json(data: dict) -> dict:
                 nums = [int(s_val[i:i+2]) for i in range(1, len(s_val), 2)]
                 tiles = [tenhou_int_to_mjai(x) for x in nums]
                 return "chi", (actor + 3) % 4, tiles[0], tiles[1:]
-            if "p" in s_val:
-                idx = s_val.index("p")
-                nums = [int(x) for x in re.findall(r"\d\d", s_val)]
-                tiles = [tenhou_int_to_mjai(x) for x in nums]
-                pai_i = min(len(tiles) - 1, idx // 2)
-                pai = tiles[pai_i]
-                cons = [tiles[i] for i in range(len(tiles)) if i != pai_i]
-                return "pon", last_discard_seat if last_discard_seat is not None else (actor + 3) % 4, pai, cons
-            if "m" in s_val:
-                idx = s_val.index("m")
-                nums = [int(x) for x in re.findall(r"\d\d", s_val)]
-                tiles = [tenhou_int_to_mjai(x) for x in nums]
-                pai_i = min(len(tiles) - 1, idx // 2)
-                pai = tiles[pai_i]
-                cons = [tiles[i] for i in range(len(tiles)) if i != pai_i]
-                return "daiminkan", last_discard_seat if last_discard_seat is not None else (actor + 3) % 4, pai, cons
-            if "k" in s_val:
-                nums = [int(x) for x in re.findall(r"\d\d", s_val)]
-                tiles = [tenhou_int_to_mjai(x) for x in nums]
-                return "kakan", actor, tiles[0], tiles[1:]
+            if "p" in s_val or "m" in s_val or "k" in s_val:
+                marker = next(c for c in "pmk" if c in s_val)
+                pos = s_val.index(marker) // 2
+                tiles = [tenhou_int_to_mjai(int(x)) for x in re.findall(r"\d\d", s_val)]
+                pai = tiles.pop(pos)
+                if marker == "k":
+                    return "kakan", actor, pai, tiles
+                # 横置牌从左到右对应上家、对家、下家。明杠的下家牌在最右。
+                offset = min(pos, 2) + 1
+                op = "pon" if marker == "p" else "daiminkan"
+                return op, (actor - offset) % 4, pai, tiles
             if "a" in s_val:
                 nums = [int(x) for x in re.findall(r"\d\d", s_val)]
                 tiles = [tenhou_int_to_mjai(x) for x in nums]
@@ -606,6 +603,7 @@ def _convert_tenhou_json(data: dict) -> dict:
             return None, actor, "", []
 
         for _ in range(400):
+            drawn_tile = None
             called = False
             if last_discard_seat is not None:
                 for offset in (1, 2, 3):
@@ -613,35 +611,37 @@ def _convert_tenhou_json(data: dict) -> dict:
                     if d_ptr[s] < len(draws[s]) and isinstance(draws[s][d_ptr[s]], str):
                         sv = draws[s][d_ptr[s]]
                         if sv.startswith("c") or ("p" in sv) or ("m" in sv):
+                            op, target, pai, cons = parse_call_str(sv, s)
+                            if target != last_discard_seat or pai != last_discard_tile:
+                                continue
                             if pending_reach is not None:
                                 mjai_evs.append({"type": "reach_accepted", "actor": pending_reach})
                                 pending_reach = None
-                            op, _, pai, cons = parse_call_str(sv, s)
                             d_ptr[s] += 1
-                            mjai_evs.append({"type": op, "actor": s, "target": last_discard_seat, "pai": last_discard_tile or pai, "consumed": cons})
+                            mjai_evs.append({"type": op, "actor": s, "target": target, "pai": pai, "consumed": cons})
                             cur_seat = s
                             called = True
                             if op == "daiminkan":
+                                if k_ptr[s] < len(discs[s]) and discs[s][k_ptr[s]] == 0:
+                                    k_ptr[s] += 1  # 明杠对应的空打牌位
                                 if dora_idx < len(doras):
                                     mjai_evs.append({"type": "dora", "dora_marker": doras[dora_idx]})
                                     dora_idx += 1
                                 if d_ptr[s] < len(draws[s]) and isinstance(draws[s][d_ptr[s]], int):
-                                    mjai_evs.append({"type": "tsumo", "actor": s, "pai": tenhou_int_to_mjai(draws[s][d_ptr[s]])})
+                                    drawn_tile = tenhou_int_to_mjai(draws[s][d_ptr[s]])
+                                    mjai_evs.append({"type": "tsumo", "actor": s, "pai": drawn_tile})
                                     d_ptr[s] += 1
                             break
             if not called:
-                if d_ptr[cur_seat] >= len(draws[cur_seat]):
+                if d_ptr[cur_seat] >= len(draws[cur_seat]) or not isinstance(draws[cur_seat][d_ptr[cur_seat]], int):
                     break
                 if pending_reach is not None:
                     mjai_evs.append({"type": "reach_accepted", "actor": pending_reach})
                     pending_reach = None
                 dv = draws[cur_seat][d_ptr[cur_seat]]
                 d_ptr[cur_seat] += 1
-                drawn_tile = tenhou_int_to_mjai(dv) if isinstance(dv, int) else None
-                if drawn_tile:
-                    mjai_evs.append({"type": "tsumo", "actor": cur_seat, "pai": drawn_tile})
-            else:
-                drawn_tile = None
+                drawn_tile = tenhou_int_to_mjai(dv)
+                mjai_evs.append({"type": "tsumo", "actor": cur_seat, "pai": drawn_tile})
 
             while k_ptr[cur_seat] < len(discs[cur_seat]):
                 kv = discs[cur_seat][k_ptr[cur_seat]]
@@ -702,6 +702,9 @@ def _convert_tenhou_json(data: dict) -> dict:
             "ju": ju,
             "ben": ben,
             "liqibang": liqibang,
+            "round_wind": chang,
+            "honba": ben,
+            "kyotaku": liqibang,
             "oya": oya,
             "scores_start": scores_start,
             "dora_markers": doras,
@@ -731,16 +734,20 @@ def _convert_dojo_mjai(data: dict) -> dict:
         if not evs or evs[0].get("type") != "start_kyoku":
             continue
         sk = evs[0]
-        chang = int(rd.get("chang", {"E": 0, "S": 1, "W": 2, "N": 3}.get(sk.get("bakaze", "E"), 0)))
+        chang = int(rd.get("chang", rd.get("round_wind", {"E": 0, "S": 1, "W": 2, "N": 3}.get(sk.get("bakaze", "E"), 0))))
         ju = int(rd.get("ju", int(sk.get("kyoku", 1)) - 1))
-        ben = int(rd.get("ben", int(sk.get("honba", 0))))
+        ben = int(rd.get("ben", rd.get("honba", sk.get("honba", 0))))
+        liqibang = int(rd.get("liqibang", rd.get("kyotaku", sk.get("kyotaku", 0))))
         rounds_out.append({
             "idx": int(rd.get("idx", i)),
             "label": str(rd.get("label") or round_label(chang, ju, ben)),
             "chang": chang,
             "ju": ju,
             "ben": ben,
-            "liqibang": int(rd.get("liqibang", int(sk.get("kyotaku", 0)))),
+            "liqibang": liqibang,
+            "round_wind": chang,
+            "honba": ben,
+            "kyotaku": liqibang,
             "oya": int(rd.get("oya", int(sk.get("oya", 0)))),
             "scores_start": [int(x) for x in (rd.get("scores_start") or sk.get("scores") or [25000] * 4)],
             "dora_markers": list(rd.get("dora_markers") or ([sk["dora_marker"]] if sk.get("dora_marker") else [])),
@@ -778,49 +785,207 @@ def load_paipu_bytes(raw_bytes: bytes) -> dict:
 # =====================================================================
 # 3. Mortal-S42 Evaluation + Exact 魂天道场 Play Score & Luck Score
 # =====================================================================
-def _eval_decision(model: MortalModel, state: V4PlayerState, seat: int, actual_idx: int, turn: int, kind: str) -> Optional[dict]:
-    res = model.evaluate_state(state, seat, "konten")
-    mask = res["mask"]
-    if res["num_legal"] <= 1:
-        return None
-    q_all = res["q_all"]
-    best_q = res["best_q"]
+_MARKERS = ("dora", "reach_accepted", "none")
 
-    if 0 <= actual_idx < ACTION_SPACE and mask[actual_idx]:
-        actual_q = float(q_all[actual_idx])
-    elif 0 <= actual_idx <= 36:
-        tname = TILE_NAMES_37[actual_idx]
-        alt = {"5m": "5mr", "5mr": "5m", "5p": "5pr", "5pr": "5p", "5s": "5sr", "5sr": "5s"}.get(tname)
-        if alt and mask[TILE_NAMES_37.index(alt)]:
-            actual_idx = TILE_NAMES_37.index(alt)
-            actual_q = float(q_all[actual_idx])
+
+def _next_action(evs, i):
+    i += 1
+    while i < len(evs) and evs[i]["type"] in _MARKERS:
+        i += 1
+    return i
+
+
+def _reaction_idx(evs, i, pov, mask):
+    """Resolve a discard or added-kan window, excluding preempted calls."""
+    k = _next_action(evs, i)
+    if k >= len(evs):
+        return 45
+    nxt = evs[k]
+    nt = nxt["type"]
+    if nt == "hora":
+        while k < len(evs) and evs[k]["type"] == "hora":
+            if evs[k].get("actor") == pov:
+                # Ordinary winning discards were excluded from the original score.
+                return 43 if evs[i]["type"] == "kakan" else None
+            k += 1
+        return 45 if mask[43] else None
+    if evs[i]["type"] == "kakan":
+        return 45
+    if nxt.get("actor") == pov:
+        if nt == "chi":
+            return chi_action_idx(nxt["pai"], nxt["consumed"])
+        if nt == "pon":
+            return 41
+        if nt == "daiminkan":
+            return 42
+    elif nt in ("pon", "daiminkan") and not mask[43]:
+        return None
+    return 45
+
+
+@dataclass(frozen=True, slots=True)
+class _Decision:
+    obs: np.ndarray
+    mask: np.ndarray
+    actual: int
+    exported: int
+    turn: int
+    kind: str
+    ev_idx: int
+    round_idx: int
+    actual_label: str
+    labels: dict
+    kan: Optional[tuple]
+
+
+def _collect_round(rd, serialized, pov):
+    state = V4PlayerState(pov, quick_eval=False)
+    state.update(json.dumps({"type": "start_game", "id": pov}))
+    evs = rd["events"]
+    turn = 0
+    skip_next_tsumo_turn = False
+    rows = []
+    for i, (ev, raw) in enumerate(zip(evs, serialized)):
+        et = ev["type"]
+        own = ev.get("actor") == pov
+        reaction = not own and et in ("dahai", "kakan")
+        if own and et in ("ankan", "kakan"):
+            skip_next_tsumo_turn = True
+        if not reaction and not (own and et in ("tsumo", "chi", "pon", "reach")):
+            state.update(raw)
+            continue
+        if own and et == "tsumo":
+            if not skip_next_tsumo_turn:
+                turn += 1
+            skip_next_tsumo_turn = False
+        elif own and et in ("chi", "pon"):
+            turn += 1
+
+        state.update_events([raw], encode_last=True)
+        mask = state.cached_mask
+        if mask is None or state.cached_obs is None or mask.sum() <= 1:
+            continue
+        # Look ahead before any marker clears the Bot's capture buffers.
+        exported = None
+        if reaction:
+            actual = _reaction_idx(evs, i, pov, mask)
+            if actual is None:
+                continue
+            kind, idx = "call", i + 1
         else:
-            return None
-    else:
-        return None
+            idx = _next_action(evs, i)
+            if idx >= len(evs) or evs[idx].get("actor") != pov:
+                continue
+            action = evs[idx]
+            kind = action["type"]
+            if kind == "reach":
+                actual = 37
+                j = _next_action(evs, idx)
+                if j < len(evs) and evs[j]["type"] == "dahai" and evs[j].get("actor") == pov:
+                    exported = 100 + mjai_to_idx37(evs[j]["pai"])
+            elif kind == "dahai":
+                actual = mjai_to_idx37(action["pai"])
+            elif kind in ("ankan", "kakan"):
+                actual, kind = 42, "kan"
+            else:
+                continue
 
-    q_loss = max(0.0, best_q - actual_q)
-    best_idx = res["greedy_idx"]
-    weight = decision_leverage_weight(q_all, mask, res["num_legal"])
+        if not (0 <= actual < ACTION_SPACE and mask[actual]):
+            alt = {4: 34, 13: 35, 22: 36, 34: 4, 35: 13, 36: 22}.get(actual)
+            if alt is None or not mask[alt]:
+                continue
+            actual = alt
+
+        # Only these labels need live Rust state. Keep secondary kan selection
+        # in the same batch as the normal decisions.
+        labels = {}
+        kan = None
+        for act in range(38, 44):
+            if mask[act]:
+                mj = action_idx_to_mjai(act, state, pov, None, mask)
+                labels[act] = mjai_to_label(mj, act)
+        if reaction and mask[43]:
+            labels[43] = "荣和"
+        km = state.cached_kan_mask
+        if mask[42] and km is not None and state.cached_kan_obs is not None and km.sum() > 1:
+            kan_labels = {
+                int(t): mjai_to_label(action_idx_to_mjai(42, state, pov, int(t), mask), 42)
+                for t in np.flatnonzero(km)
+            }
+            kan = (state.cached_kan_obs.copy(), km.copy(), kan_labels)
+        rows.append(_Decision(
+            state.cached_obs.copy(), mask.copy(), actual, exported if exported is not None else actual,
+            max(1, turn) if reaction else turn, kind, idx, rd["idx"],
+            action_idx_to_label(actual, state), labels, kan,
+        ))
+    return rows
+
+
+def _score_decision(row, q_all, kan_q):
+    actual_idx = row.actual
+    best_idx = max(range(ACTION_SPACE), key=q_all.__getitem__)
+    q_loss = max(0.0, q_all[best_idx] - q_all[actual_idx])
+    weight = decision_leverage_weight(q_all, row.mask, int(row.mask.sum()))
+    # Candidate sorting uses rounded Q and preserves action order on ties.
+    top = max((i for i, legal in enumerate(row.mask) if legal), key=lambda i: round(q_all[i], 3))
+    if top == 42 and kan_q is not None:
+        best_label = row.kan[2][max(row.kan[2], key=kan_q.__getitem__)]
+    else:
+        best_label = row.labels.get(top) or action_idx_to_label(top, None)
     return {
-        "turn": turn,
-        "kind": kind,
-        "actual_idx": actual_idx,
+        "turn": row.turn,
+        "kind": row.kind,
+        "actual_idx": row.exported,
         "best_idx": best_idx,
-        "actual_label": action_idx_to_label(actual_idx, state),
-        "best_label": res["top"][0]["label"],
+        "actual_label": row.actual_label,
+        "best_label": best_label,
         "q_loss": round(q_loss, 3),
         "weight": round(weight, 3),
         "is_best": (actual_idx == best_idx or q_loss <= Q_BEST_MAX),
         "is_bad": (q_loss >= Q_BAD_MIN),
+        "ev_idx": row.ev_idx,
+        "round_idx": row.round_idx,
     }
+
+
+def _evaluate_seats(game, seats, model):
+    groups = []
+    for rd in game["rounds"]:
+        serialized = tuple(json.dumps(ev, separators=(",", ":")) for ev in rd["events"])
+        if len(seats) == 1:
+            groups.append(_collect_round(rd, serialized, seats[0]))
+        else:
+            futures = [model._encode_pool.submit(_collect_round, rd, serialized, s) for s in seats]
+            groups.extend(f.result() for f in futures)
+
+    features = []
+    for group in groups:
+        for row in group:
+            features.append((row.obs, row.mask))
+            if row.kan is not None:
+                features.append(row.kan[:2])
+    reports = {s: [] for s in seats}
+    q_rows = iter(())
+    if features:
+        obs, masks = zip(*features)
+        q_rows = iter(model.forward_obs_batch(np.stack(obs), np.stack(masks)).tolist())
+    for i, group in enumerate(groups):
+        decs = []
+        for row in group:
+            q = next(q_rows)
+            decs.append(_score_decision(row, q, next(q_rows) if row.kan is not None else None))
+        reports[seats[i % len(seats)]].append(decs)
+    return [_summarize_game(game, s, reports[s]) for s in seats]
 
 
 def evaluate_game(game: dict, seat: Optional[int] = None, model: Optional[MortalModel] = None) -> dict:
     if model is None:
         model = MortalModel.get()
     pov = game["pov_seat"] if seat is None else int(seat) % 4
+    return _evaluate_seats(game, [pov], model)[0]
 
+
+def _summarize_game(game, pov, decisions_by_round):
     round_reports = []
     tot_decs = 0
     tot_best = 0
@@ -831,142 +996,8 @@ def evaluate_game(game: dict, seat: Optional[int] = None, model: Optional[Mortal
     tot_deal_ins = 0
     score_curve = []
 
-    for rd in game["rounds"]:
+    for rd, decs in zip(game["rounds"], decisions_by_round):
         evs = rd["events"]
-        state = V4PlayerState(pov, quick_eval=False)
-        state.update(json.dumps({"type": "start_game", "id": pov}))
-
-        sk = evs[0]
-        pov_hand = list(sk["tehais"][pov])
-        pov_melds_tiles: List[str] = []
-        init_shanten = 3
-        turn = 0
-        skip_next_tsumo_turn = False
-        decs: List[dict] = []
-
-        for idx_e, ev in enumerate(evs):
-            et = ev["type"]
-            actor = ev.get("actor", -1)
-            ev_json = json.dumps(ev, separators=(",", ":"))
-
-            if et == "start_kyoku":
-                state.update(ev_json)
-                try:
-                    init_shanten = int(state.shanten)
-                except Exception:
-                    init_shanten = 3
-                continue
-
-            if et == "tsumo":
-                if actor == pov:
-                    if skip_next_tsumo_turn:
-                        skip_next_tsumo_turn = False
-                    else:
-                        turn += 1
-                    pov_hand.append(ev["pai"])
-                    state.update_events([ev_json], encode_last=True)
-                else:
-                    state.update(ev_json)
-
-            elif et == "reach":
-                if actor == pov:
-                    d = _eval_decision(model, state, pov, 37, turn, "reach")
-                    if d:
-                        d["ev_idx"] = idx_e
-                        d["round_idx"] = rd["idx"]
-                        decs.append(d)
-                    state.update_events([ev_json], encode_last=True)
-                else:
-                    state.update(ev_json)
-
-            elif et == "dahai":
-                pai = ev["pai"]
-                if actor == pov:
-                    d = _eval_decision(model, state, pov, mjai_to_idx37(pai), turn, "dahai")
-                    if d:
-                        d["ev_idx"] = idx_e
-                        d["round_idx"] = rd["idx"]
-                        decs.append(d)
-                    if pai in pov_hand:
-                        pov_hand.remove(pai)
-                    state.update(ev_json)
-                else:
-                    state.update_events([ev_json], encode_last=True)
-                    if state.cached_mask is not None and int(np.sum(state.cached_mask)) > 1:
-                        react_idx = 45
-                        trumped = False
-                        # Scan immediate reactions (skipping dora/reach_accepted markers,
-                        # and checking ALL consecutive hora events for Double/Triple Ron)
-                        k = idx_e + 1
-                        while k < len(evs) and evs[k]["type"] in ("dora", "reach_accepted"):
-                            k += 1
-                        if k < len(evs):
-                            nxt = evs[k]
-                            nt = nxt["type"]
-                            if nt == "hora":
-                                hora_actors = set()
-                                while k < len(evs) and evs[k]["type"] == "hora":
-                                    hora_actors.add(evs[k].get("actor"))
-                                    k += 1
-                                if pov in hora_actors:
-                                    react_idx = 43
-                                elif not bool(state.cached_mask[43]):
-                                    # Another player Ron'd, trumping pov's chi/pon/kan opportunity
-                                    trumped = True
-                            elif nxt.get("actor") == pov:
-                                if nt == "chi":
-                                    react_idx = chi_action_idx(nxt["pai"], nxt["consumed"])
-                                elif nt == "pon":
-                                    react_idx = 41
-                                elif nt == "daiminkan":
-                                    react_idx = 42
-                            elif nt in ("pon", "daiminkan") and not bool(state.cached_mask[43]):
-                                # Another player Pon/Daiminkan'd, trumping pov's chi opportunity
-                                trumped = True
-                        if react_idx != 43 and not trumped:
-                            d = _eval_decision(model, state, pov, react_idx, max(1, turn), "call")
-                            if d:
-                                d["ev_idx"] = idx_e + 1
-                                d["round_idx"] = rd["idx"]
-                                decs.append(d)
-
-            elif et in ("chi", "pon", "daiminkan"):
-                if actor == pov:
-                    for c in ev.get("consumed") or []:
-                        if c in pov_hand:
-                            pov_hand.remove(c)
-                        pov_melds_tiles.append(c)
-                    if ev.get("pai"):
-                        pov_melds_tiles.append(ev["pai"])
-                    if et in ("chi", "pon"):
-                        turn += 1
-                        state.update_events([ev_json], encode_last=True)
-                    else:
-                        state.update(ev_json)
-                else:
-                    state.update(ev_json)
-
-            elif et in ("ankan", "kakan"):
-                if actor == pov:
-                    d = _eval_decision(model, state, pov, 42, turn, "kan")
-                    if d:
-                        d["ev_idx"] = idx_e
-                        d["round_idx"] = rd["idx"]
-                        decs.append(d)
-                    skip_next_tsumo_turn = True
-                    if et == "kakan" and ev.get("pai") in pov_hand:
-                        pov_hand.remove(ev["pai"])
-                        pov_melds_tiles.append(ev["pai"])
-                    elif et == "ankan":
-                        for c in ev.get("consumed") or []:
-                            if c in pov_hand:
-                                pov_hand.remove(c)
-                            pov_melds_tiles.append(c)
-                state.update(ev_json)
-
-            else:
-                state.update(ev_json)
-
         n_dec = len(decs)
         q_sum = sum(min(d["q_loss"], 2.2) * d.get("weight", 1.0) for d in decs)
         w_sum = sum(d.get("weight", 1.0) for d in decs)
@@ -1046,8 +1077,7 @@ def evaluate_all_seats(raw_or_game, model: Optional[MortalModel] = None) -> dict
     if model is None:
         model = MortalModel.get()
     seats_out = []
-    for s in range(4):
-        rep = evaluate_game(game, seat=s, model=model)
+    for s, rep in enumerate(_evaluate_seats(game, range(4), model)):
         seats_out.append({
             "seat": s,
             "name": rep["pov_name"],

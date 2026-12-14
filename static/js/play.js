@@ -79,7 +79,7 @@ async function fetchPlayFullReview(matchUid) {
 }
 
 function openPlayReviewMistakes(entryId, povSeat) {
-  const modalBg = document.getElementById("modalBg");
+  const modalBg = document.getElementById("summaryModal");
   if (modalBg) modalBg.classList.remove("show");
   if (typeof openSavedMajsoulEntry === "function") {
     openSavedMajsoulEntry(entryId, "mistakes", povSeat);
@@ -87,7 +87,7 @@ function openPlayReviewMistakes(entryId, povSeat) {
 }
 
 function openPlayReviewInPaipu(entryId) {
-  const modalBg = document.getElementById("modalBg");
+  const modalBg = document.getElementById("summaryModal");
   if (modalBg) modalBg.classList.remove("show");
   if (typeof switchTab === "function") switchTab("paipu");
   if (typeof paipuLibExpandedId !== "undefined") paipuLibExpandedId = entryId;
@@ -163,7 +163,7 @@ function togglePlayPanel(key) {
   const card = document.getElementById(cardMap[key]);
   if (card) card.classList.toggle("collapsed", !isOpen);
   const chev = document.getElementById(chevMap[key]);
-  if (chev) chev.textContent = isOpen ? "▾" : "▸";
+  if (chev) chev.textContent = isOpen ? "▾" : "▴";
 
   if (key === "ukeire") {
     if (isOpen) renderUkeirePanel();
@@ -370,7 +370,7 @@ function render() {
   // Render right sidebar panels
   const undoBtn = document.getElementById("undoPlayBtn");
   if (undoBtn) undoBtn.disabled = busy || !gState.can_undo;
-  renderHintPanel();
+  if (playPanels.hint) renderHintPanel();
   renderLiveEvalPanel();
   renderUkeirePanel();
 
@@ -544,8 +544,18 @@ async function stepBotOnce() {
   busy = true;
   try {
     const res = await fetch("/api/step_bot", { method: "POST" });
-    if (res.ok) {
-      gState = await res.json();
+    if (!res.ok) throw new Error(String(res.status));
+    gState = await res.json();
+  } catch (err) {
+    console.error(err);
+    try {
+      const state = await fetch("/api/state");
+      if (!state.ok) throw new Error(String(state.status));
+      gState = await state.json();
+    } catch (syncError) {
+      console.error(syncError);
+      botTimer = setTimeout(stepBotOnce, Math.max(800, botSpeedMs));
+      return;
     }
   } finally {
     busy = false;
@@ -556,6 +566,7 @@ async function stepBotOnce() {
 async function fetchState() {
   clearBotTimer();
   const res = await fetch("/api/state");
+  if (!res.ok) throw new Error(String(res.status));
   gState = await res.json();
   if (gState && gState.deep_rollouts) {
     window.SERVER_DEEP_ROLLOUTS = gState.deep_rollouts;
@@ -598,53 +609,63 @@ async function doAction(idx) {
   }
 }
 
-async function nextRound() {
+async function requestPlayUpdate(url, body, failure, onSuccess) {
+  if (busy) {
+    showToast("操作处理中，请稍后重试");
+    return;
+  }
+  const waiting = gState?.waiting_for_bots;
   clearBotTimer();
-  playShowHiddenHands = false;
-  const res = await fetch("/api/next_round", { method: "POST" });
-  gState = await res.json();
-  await afterStateUpdate();
-}
-
-async function undoPlayMove() {
-  if (busy || !gState || !gState.can_undo) return;
-  clearBotTimer();
-  playShowHiddenHands = false;
   busy = true;
+  let updated = false;
   try {
-    const res = await fetch("/api/undo", { method: "POST" });
-    if (!res.ok) {
-      showToast("本局暂无可撤销的操作");
-      return;
+    const options = { method: "POST" };
+    if (body) {
+      options.headers = { "Content-Type": "application/json" };
+      options.body = JSON.stringify(body);
     }
+    const res = await fetch(url, options);
+    if (!res.ok) throw new Error(String(res.status));
     gState = await res.json();
-    showToast("已悔棋");
-  } catch (e) {
-    console.error(e);
+    updated = true;
+  } catch (err) {
+    console.error(err);
+    showToast(failure);
   } finally {
     busy = false;
   }
-  await afterStateUpdate();
+  if (updated) onSuccess?.();
+  if (updated || waiting) await afterStateUpdate();
+}
+
+async function nextRound() {
+  await requestPlayUpdate("/api/next_round", null, "进入下一局失败", () => {
+    playShowHiddenHands = false;
+  });
+}
+
+async function undoPlayMove() {
+  if (!gState?.can_undo) return;
+  await requestPlayUpdate("/api/undo", null, "悔棋失败", () => {
+    playShowHiddenHands = false;
+    showToast("已悔棋");
+  });
 }
 
 async function startNewGame() {
-  clearBotTimer();
-  playShowHiddenHands = false;
-  _resetPlayFullReview();
-  if (typeof clearMajsoulPlayBar === "function") clearMajsoulPlayBar();
   const mode = document.getElementById("modeSel").value;
   const diffs = [
     document.getElementById("diff1").value,
     document.getElementById("diff2").value,
     document.getElementById("diff3").value,
   ];
-  const res = await fetch("/api/new_game", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ game_mode: mode, difficulties: diffs, auto_riichi_tsumogiri: true }),
+  await requestPlayUpdate("/api/new_game", {
+    game_mode: mode, difficulties: diffs, auto_riichi_tsumogiri: true,
+  }, "新对局启动失败", () => {
+    playShowHiddenHands = false;
+    _resetPlayFullReview();
+    if (typeof clearMajsoulPlayBar === "function") clearMajsoulPlayBar();
   });
-  gState = await res.json();
-  await afterStateUpdate();
 }
 
 async function updateDifficultiesLive() {
@@ -653,21 +674,25 @@ async function updateDifficultiesLive() {
     document.getElementById("diff2").value,
     document.getElementById("diff3").value,
   ];
-  const res = await fetch("/api/set_difficulty", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ difficulties: diffs }),
-  });
-  gState = await res.json();
-  render();
+  await requestPlayUpdate("/api/set_difficulty", { difficulties: diffs }, "难度更新失败");
 }
 
+let playHintGen = 0;
 async function askHint() {
-  const res = await fetch("/api/hint", { method: "POST" });
-  const h = await res.json();
-  if (gState) {
-    gState.hint = h;
-    render();
+  if (!gState) return;
+  const state = gState;
+  const gen = ++playHintGen;
+  const key = () => JSON.stringify([gState?.round_label, gState?.replay?.steps?.length]);
+  const reqKey = key();
+  try {
+    const res = await fetch("/api/hint", { method: "POST" });
+    if (!res.ok) throw new Error(String(res.status));
+    const hint = await res.json();
+    if (gen !== playHintGen || state !== gState || key() !== reqKey) return;
+    gState.hint = hint;
+    if (playPanels.hint) render();
+  } catch (err) {
+    console.error(err);
   }
 }
 

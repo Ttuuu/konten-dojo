@@ -144,7 +144,10 @@ function setPuzzleChoices(n) {
 }
 
 let pzPollTimer = null;
-
+let pzPollGen = 0;
+let pzDeepGen = 0;
+let pzDeepStarting = false;
+let pzDeepController = null;
 let pzDeepJobId = null;
 let pzDeepTargetN = 0;
 let pzDeepPollTimer = null;
@@ -154,6 +157,7 @@ function getDeepRolloutTarget() {
 }
 
 function stopPuzzlePoll() {
+  ++pzPollGen;
   if (pzPollTimer !== null) {
     clearTimeout(pzPollTimer);
     pzPollTimer = null;
@@ -161,11 +165,15 @@ function stopPuzzlePoll() {
 }
 
 function stopDeepRolloutPoll(cancelServer = false) {
+  ++pzDeepGen;
+  const hadJob = pzDeepStarting || pzDeepJobId !== null;
+  pzDeepStarting = false;
+  pzDeepController?.abort();
+  pzDeepController = null;
   if (pzDeepPollTimer !== null) {
     clearTimeout(pzDeepPollTimer);
     pzDeepPollTimer = null;
   }
-  const hadJob = pzDeepJobId !== null;
   pzDeepJobId = null;
   pzDeepTargetN = 0;
   if (pzData && (pzData.deep_status === "computing" || pzData.deep_status === "partial")) {
@@ -177,61 +185,83 @@ function stopDeepRolloutPoll(cancelServer = false) {
   }
 }
 
-function pollDeepAnalysis(analysisId, targetPz, attempt = 0) {
-  if (pzDeepPollTimer !== null) {
-    clearTimeout(pzDeepPollTimer);
-    pzDeepPollTimer = null;
+function pollPuzzleAnalysis(puzzleId) {
+  if (!puzzleId || pzData?.puzzle_id !== puzzleId || pzDeepStarting || pzDeepJobId !== null) return;
+  stopPuzzlePoll();
+  startPuzzlePolling(puzzleId, pzData, false);
+}
+
+function startPuzzlePolling(id, target, deep) {
+  const gen = deep ? pzDeepGen : pzPollGen;
+  const active = () => pzData === target && (deep
+    ? gen === pzDeepGen && id === pzDeepJobId
+    : gen === pzPollGen && id === target.puzzle_id);
+  const statusKey = deep ? "deep_status" : "analysis_status";
+  const progressKey = deep ? "deep_progress" : "analysis_progress";
+  const signature = () => JSON.stringify([
+    target[statusKey], target[progressKey],
+    Object.values(target.analysis || {}).map(a => a?.n_rollouts),
+  ]);
+  let previous = signature();
+  let failures = 0;
+  let remaining = deep ? 1200 : 90;
+
+  function schedule(delay) {
+    if (!active()) return;
+    const timer = setTimeout(tick, delay);
+    if (deep) pzDeepPollTimer = timer;
+    else pzPollTimer = timer;
   }
-  if (!analysisId || pzDeepJobId !== analysisId || pzData !== targetPz || attempt > 1200) {
-    return;
-  }
-  pzDeepPollTimer = setTimeout(async () => {
-    pzDeepPollTimer = null;
-    if (pzDeepJobId !== analysisId || pzData !== targetPz) return;
+
+  async function tick() {
+    if (!active()) return;
+    if (deep) pzDeepPollTimer = null;
+    else pzPollTimer = null;
+    let d;
     try {
-      const res = await fetch(`/api/puzzle_analysis/${encodeURIComponent(analysisId)}`);
-      if (!res.ok) return;
-      const d = await res.json();
-      if (pzDeepJobId !== analysisId || pzData !== targetPz) return;
-      if (d.status === "ready" && d.data) {
-        targetPz.analysis = d.data;
-        targetPz.analysis_status = "ready";
-        targetPz.analysis_progress = null;
-        targetPz.n_rollouts = pzDeepTargetN || targetPz.n_rollouts;
-        targetPz.deep_status = "ready";
-        targetPz.deep_progress = null;
-        pzDeepJobId = null;
-        if (pzRevealed) renderPuzzle();
-        return;
-      }
-      if (d.status === "partial" && d.data) {
-        targetPz.analysis = d.data;
-        targetPz.deep_status = "partial";
-        targetPz.deep_progress = d.progress || null;
-        if (pzRevealed) renderPuzzle();
-      } else if (d.status === "computing" && d.progress) {
-        targetPz.deep_progress = d.progress;
-        if (pzRevealed) renderPuzzle();
-      }
-      if (d.status === "error" || d.status === "not_found") {
-        targetPz.deep_status = null;
-        targetPz.deep_progress = null;
-        pzDeepJobId = null;
-        if (pzRevealed) renderPuzzle();
-        return;
-      }
-    } catch (e) {
-      console.error(e);
+      const res = await fetch(`/api/puzzle_analysis/${encodeURIComponent(id)}`);
+      if (!res.ok) throw new Error(String(res.status));
+      d = await res.json();
+      if (!d?.status) throw new Error("分析状态缺失");
+      failures = 0;
+    } catch (err) {
+      if (!active()) return;
+      if (++failures <= 3) return schedule(800);
+      d = { status: "error" };
     }
-    pollDeepAnalysis(analysisId, targetPz, attempt + 1);
-  }, 450);
+    if (!active()) return;
+    const pending = ["computing", "partial"].includes(d.status) && --remaining > 0;
+    const ready = d.status === "ready" && d.data;
+    if ((ready || d.status === "partial") && d.data) target.analysis = d.data;
+    if (pending) {
+      target[statusKey] = d.status;
+      target[progressKey] = d.progress || null;
+      schedule(450);
+    } else {
+      const status = ready ? "ready" : (["cancelled", "not_found"].includes(d.status) ? d.status : "error");
+      if (deep) {
+        if (ready) target.n_rollouts = pzDeepTargetN || target.n_rollouts;
+        stopDeepRolloutPoll();
+      } else {
+        stopPuzzlePoll();
+      }
+      target[statusKey] = status;
+      target[progressKey] = null;
+      if (ready) target.analysis_status = "ready";
+      if (status === "error") showToast("推演中断");
+    }
+    const next = signature();
+    if (previous !== next && pzRevealed) renderPuzzleAnswer();
+    previous = next;
+  }
+  schedule(450);
 }
 
 async function triggerDeepRollout() {
   if (!pzData || !pzRevealed) return;
-  if (pzDeepJobId !== null) {
+  if (pzDeepStarting || pzDeepJobId !== null) {
     stopDeepRolloutPoll(true);
-    renderPuzzle();
+    renderPuzzleAnswer();
     return;
   }
   const canDeep = !!(pzData.puzzle_id || (pzData.replay && pzData.replay.seed !== undefined));
@@ -242,11 +272,19 @@ async function triggerDeepRollout() {
   stopPuzzlePoll();
   const targetPz = pzData;
   const targetN = getDeepRolloutTarget();
+  const gen = ++pzDeepGen;
+  pzDeepStarting = true;
+  pzDeepController = new AbortController();
+  if (["computing", "partial"].includes(targetPz.analysis_status)) {
+    targetPz.analysis_status = "cancelled";
+    targetPz.analysis_progress = null;
+  }
   targetPz.deep_status = "computing";
   targetPz.deep_progress = [0, targetN];
-  renderPuzzle();
+  renderPuzzleAnswer();
   try {
     const res = await fetch("/api/puzzle_deep_analysis", {
+      signal: pzDeepController.signal,
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -261,59 +299,21 @@ async function triggerDeepRollout() {
       throw new Error(err.detail || "启动深度精算失败");
     }
     const d = await res.json();
-    if (pzData !== targetPz) {
-      fetch("/api/puzzle_cancel_analysis", { method: "POST" }).catch(() => {});
-      return;
-    }
+    if (gen !== pzDeepGen || pzData !== targetPz) return;
+    if (!d.analysis_id) throw new Error("精算任务缺失");
+    pzDeepStarting = false;
+    pzDeepController = null;
     pzDeepJobId = d.analysis_id;
     pzDeepTargetN = d.n_rollouts || targetN;
     targetPz.deep_progress = [0, pzDeepTargetN];
-    renderPuzzle();
-    pollDeepAnalysis(pzDeepJobId, targetPz);
+    startPuzzlePolling(pzDeepJobId, targetPz, true);
+    renderPuzzleAnswer();
   } catch (e) {
-    console.error(e);
-    targetPz.deep_status = null;
-    targetPz.deep_progress = null;
-    pzDeepJobId = null;
-    if (typeof showToast === "function") showToast(e.message || "深度精算启动失败");
-    if (pzData === targetPz) renderPuzzle();
+    if (gen !== pzDeepGen || pzData !== targetPz) return;
+    stopDeepRolloutPoll();
+    showToast(e.message || "精算启动失败");
+    renderPuzzleAnswer();
   }
-}
-
-function pollPuzzleAnalysis(puzzleId, attempt = 0) {
-  stopPuzzlePoll();
-  if (!puzzleId || !pzData || pzData.puzzle_id !== puzzleId || attempt > 90) return;
-  pzPollTimer = setTimeout(async () => {
-    pzPollTimer = null;
-    if (!pzData || pzData.puzzle_id !== puzzleId) return;
-    try {
-      const res = await fetch(`/api/puzzle_analysis/${encodeURIComponent(puzzleId)}`);
-      if (!res.ok) return;
-      const d = await res.json();
-      if (!pzData || pzData.puzzle_id !== puzzleId) return;
-      if (d.status === "ready" && d.data) {
-        pzData.analysis = d.data;
-        pzData.analysis_status = "ready";
-        pzData.analysis_progress = null;
-        if (pzRevealed) renderPuzzle();
-        return;
-      }
-      if (d.status === "partial" && d.data) {
-        pzData.analysis = d.data;
-        pzData.analysis_status = "partial";
-        pzData.analysis_progress = d.progress || null;
-        if (pzRevealed) renderPuzzle();
-      }
-      if (d.status === "error" || d.status === "not_found") {
-        pzData.analysis_status = d.status;
-        if (pzRevealed) renderPuzzle();
-        return;
-      }
-    } catch (e) {
-      console.error(e);
-    }
-    pollPuzzleAnalysis(puzzleId, attempt + 1);
-  }, 450);
 }
 
 function syncCurrentPuzzleHistory() {
@@ -356,7 +356,7 @@ function restorePuzzleFromHistory(idx) {
   pzRevealed = entry.revealed;
   pzShowHiddenHands = false;
   renderPuzzle();
-  if (pzData && pzData.puzzle_id && pzData.analysis_status === "computing") {
+  if (pzData && pzData.puzzle_id && ["computing", "partial"].includes(pzData.analysis_status)) {
     pollPuzzleAnalysis(pzData.puzzle_id);
   }
 }
@@ -406,7 +406,7 @@ async function loadPuzzle(forceNew = false) {
     pzData = await res.json();
     pushPuzzleToHistory();
     renderPuzzle();
-    if (pzData.puzzle_id && pzData.analysis_status === "computing") {
+    if (pzData.puzzle_id && ["computing", "partial"].includes(pzData.analysis_status)) {
       pollPuzzleAnalysis(pzData.puzzle_id);
     }
   } catch (e) {
@@ -488,6 +488,61 @@ function getPickedOptionObj() {
     return pool.find(o => o.action_idx === pzBestPick) || null;
   }
   return (pzData.options || []).find(o => o.letter === pzBestPick) || null;
+}
+
+function puzzleDiffCard(target, pick, dt) {
+  const aiBest = target.ranked?.[0];
+  if (!pzRevealed || !pick || aiBest?.mjai_type !== "dahai") return "";
+  const match = o => o.action_idx === pick.action_idx;
+  const pickedObj = target.ranked.find(match) || target.all_legal?.find(match) || pick;
+  if (pickedObj.mjai_type !== "dahai" || !aiBest.pai || !pickedObj.pai || pickedObj.pai === aiBest.pai) return "";
+  const tile = t => `<span class="pz-diff-tile">${tileHtmlForBoard(t.pai, dt, "xs")}×${t.rem}</span>`;
+  let html = "";
+  if (Array.isArray(aiBest.tiles) && Array.isArray(pickedObj.tiles)) {
+    const ai = new Set(aiBest.tiles.map(t => t.pai));
+    const user = new Set(pickedObj.tiles.map(t => t.pai));
+    const aiOnly = aiBest.tiles.filter(t => !user.has(t.pai));
+    const userOnly = pickedObj.tiles.filter(t => !ai.has(t.pai));
+    const shared = aiBest.tiles.filter(t => user.has(t.pai));
+    const sum = tiles => tiles.reduce((n, t) => n + t.rem, 0);
+    const delta = sum(aiBest.tiles) - sum(pickedObj.tiles);
+    const line = (side, label, tiles) => `<div class="pz-diff-line pz-diff-${side}"><span class="pz-diff-label">${label}</span>${tiles.map(tile).join("") || "无"}</div>`;
+    html += line("ai", "Mortal 独有", aiOnly) + line("user", "你的独有", userOnly);
+    html += `<div class="pz-diff-line" title="Mortal 进张减去你的进张">共同进张 ${sum(shared)} 枚 · 进张差 ${delta > 0 ? "+" : ""}${delta} 枚</div>`;
+  }
+  if (aiBest.shanten === 1 && pickedObj.shanten === 1) {
+    const key = aiBest.pai + "|" + pickedObj.pai;
+    const cache = target._diffCache ||= {};
+    if (!Object.hasOwn(cache, key)) {
+      cache[key] = null;
+      fetch("/api/puzzle_explain_diff", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ board: target.board, ai_pai: aiBest.pai, user_pai: pickedObj.pai }),
+      }).then(res => {
+        if (!res.ok) throw new Error(String(res.status));
+        return res.json();
+      }).then(data => {
+        cache[key] = data;
+        if (pzData === target && pzRevealed && getPickedOptionObj()?.action_idx === pick.action_idx) renderPuzzleAnswer();
+      }).catch(err => console.error(err));
+    }
+    const tc = cache[key]?.tenpai_compare;
+    if (tc) {
+      html += `<div class="pz-diff-summary">进听后最大待牌均值 · Mortal ${tc.ai_avg_waits}枚 / 你 ${tc.user_avg_waits}枚</div>`;
+      const gap = r => Math.abs(r.ai.wait_rem - r.user.wait_rem);
+      const rows = [...tc.rows].sort((a, b) => gap(b) - gap(a));
+      const expanded = !!target._diffExpanded;
+      const side = (cls, label, info) => `<div class="pz-diff-side pz-diff-${cls}">${label} 听 ${info.waits.map(p => tileHtmlForBoard(p, dt, "xs")).join("")} · ${info.wait_rem}枚${info.furiten ? '<span class="pz-diff-furiten">振听</span>' : ""}</div>`;
+      for (const r of expanded ? rows : rows.slice(0, 3)) {
+        html += `<div class="pz-diff-row"><div class="pz-diff-side">摸入 ${tile({ pai: r.draw_pai, rem: r.draw_rem })}</div>${side("ai", "Mortal", r.ai)}${side("user", "你", r.user)}</div>`;
+      }
+      if (rows.length > 3) {
+        html += `<button type="button" class="pz-diff-toggle" aria-expanded="${expanded}">${expanded ? "收起 ▴" : "展开全部 (" + rows.length + ") ▾"}</button>`;
+      }
+    }
+  }
+  return html ? `<section class="pz-diff-card">${html}</section>` : "";
 }
 
 function renderPuzzle() {
@@ -633,7 +688,20 @@ function renderPuzzle() {
     </div>`;
   }).join("");
 
-  // Answer panel & bottom-right verdict pill
+  renderPuzzleAnswer();
+  renderMajsoulQueueBar();
+  const takeOverBtn = document.getElementById("takeOverPzBtn");
+  if (takeOverBtn) takeOverBtn.disabled = !(pzData && pzData.replay);
+  const prevBtn = document.getElementById("prevPzBtn");
+  if (prevBtn) prevBtn.disabled = pzLoading || pzHistIdx <= 0;
+  syncCurrentPuzzleHistory();
+}
+
+function renderPuzzleAnswer() {
+  if (!pzData) return;
+  const freeMode = isFreePuzzle();
+  const pickedObj = pzRevealed ? getPickedOptionObj() : null;
+  const dt = pzData.board.dora_tiles;
   const ansEl = document.getElementById("pzAnswerPanel");
   const hintLbl = document.getElementById("pzIntentHint");
   const deepBtn = document.getElementById("pzDeepBtn");
@@ -711,6 +779,13 @@ function renderPuzzle() {
     const displayList = [...(pzData.ranked || [])];
     if (freeMode && pickedObj && !displayList.some(x => x.action_idx === pickedObj.action_idx)) {
       displayList.push({ ...pickedObj, _outsideTop: true });
+      const DISP_TEMP = 0.85;
+      const maxQ = Math.max(...displayList.map(o => o.q));
+      const weights = displayList.map(o => Math.exp((o.q - maxQ) / DISP_TEMP));
+      const total = weights.reduce((a, b) => a + b, 0);
+      displayList.forEach((o, i) => {
+        displayList[i] = { ...o, rel_prob: +(100 * weights[i] / total).toFixed(1) };
+      });
     }
 
     html += displayList.map((item, i) => {
@@ -747,7 +822,17 @@ function renderPuzzle() {
         const ptsCls = ptsVal > 0 ? "m-pts" : "m-deal low";
         const ptsTxt = `<span title="去里宝/一发 + 满贯折算后的净胡牌打点参考">打点 <b class="${ptsCls}">${ptsVal}</b></span>`;
         let evTxt = "";
-        if (an.robust_ev !== undefined && an.robust_ev !== null) {
+        if (i > 0 && an.paired_n >= 2 && an.paired_ev_diff != null && an.paired_ev_ci95 != null) {
+          const diff = an.paired_ev_diff;
+          const ci = an.paired_ev_ci95;
+          const title = `${an.paired_n} 盘同世界配对 95% 置信区间`;
+          if (Math.abs(diff) < ci) {
+            evTxt = `<span title="${title}内">较一选 &lt;±${ci}</span>`;
+          } else {
+            const color = diff > 0 ? "#4ade80" : diff < 0 ? "#f87171" : "#cbd5e1";
+            evTxt = `<span title="${title}">较一选 <b style="color:${color}">${diff > 0 ? "+" : ""}${diff} (±${ci})</b></span>`;
+          }
+        } else if (an.robust_ev != null) {
           if (i === 0 || ai1Ev === null) {
             const evSign = an.robust_ev > 0 ? "+" : "";
             const evColor = an.robust_ev > 0 ? "#4ade80" : (an.robust_ev < 0 ? "#f87171" : "#cbd5e1");
@@ -766,17 +851,11 @@ function renderPuzzle() {
           }
         }
         let chips = ukeTag;
-        if (an.is_fold) {
-          chips += `<span class="yaku-chip fold">弃和 / 兜牌</span>`;
-        } else {
-          if (an.top_yaku && an.top_yaku.length > 0) {
-            chips += an.top_yaku.map(y => `<span class="yaku-chip">${y.name} ${y.pct}%</span>`).join("");
-          } else if (an.win_rate === 0) {
-            chips += `<span class="yaku-chip fold">兜牌 / 过渡</span>`;
-          }
-          if (an.call_rate >= 25) {
-            chips += `<span class="yaku-chip call">副露 ${Math.round(an.call_rate)}%</span>`;
-          }
+        if (an.top_yaku?.length) {
+          chips += an.top_yaku.map(y => `<span class="yaku-chip">${y.name} ${y.pct}%</span>`).join("");
+        }
+        if (an.call_rate >= 25) {
+          chips += `<span class="yaku-chip call">副露 ${Math.round(an.call_rate)}%</span>`;
         }
         intentHtml = `<div class="intent-box">
           <div class="intent-metrics">
@@ -821,14 +900,13 @@ function renderPuzzle() {
       const note = `<div class="ms-origin-note">雀魂原局（${m.label || ""} 第${m.turn || "?"}巡）实打：<b>${m.actual}</b>${qTxt}</div>`;
       html = note + html;
     }
-    ansEl.innerHTML = html;
+    ansEl.innerHTML = puzzleDiffCard(pzData, pickedObj, dt) + html;
+    const toggle = ansEl.querySelector(".pz-diff-toggle");
+    if (toggle) toggle.onclick = () => {
+      pzData._diffExpanded = !pzData._diffExpanded;
+      renderPuzzleAnswer();
+    };
   }
-  renderMajsoulQueueBar();
-  const takeOverBtn = document.getElementById("takeOverPzBtn");
-  if (takeOverBtn) takeOverBtn.disabled = !(pzData && pzData.replay);
-  const prevBtn = document.getElementById("prevPzBtn");
-  if (prevBtn) prevBtn.disabled = pzLoading || pzHistIdx <= 0;
-  syncCurrentPuzzleHistory();
 }
 
 function recordPuzzleAnswer(qLoss) {

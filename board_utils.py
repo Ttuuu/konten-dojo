@@ -263,6 +263,8 @@ def reconstruct_kyoku_state(kyoku_events: List[dict]) -> Dict[str, Any]:
         elif t == "kakan":
             a = ev["actor"]
             pai = ev["pai"]
+            last_actor = a
+            last_tile = pai
             remove_tile(a, pai)
             d = mjai_to_deaka(pai)
             updated = False
@@ -373,28 +375,39 @@ def _hand_to_136(hand_mjai: List[str]) -> List[int]:
     return out
 
 
-def _ukeire_for_hand(hand_mjai: List[str], visible_cnt: List[int]) -> Tuple[int, set, int]:
-    """Return (shanten, effective_t34_set, remaining_effective_tiles) for a 3k+1 closed hand."""
+def _ukeire_for_hand(
+    hand_mjai: List[str], visible_cnt: List[int], *, cache=None, shanten_cache=None, waits_only=False,
+) -> Tuple[int, set, int]:
+    """Cache structural improvements only. Visibility changes even on tsumogiri."""
     h136 = _hand_to_136(hand_mjai)
     if not h136:
         return 6, set(), 0
-    sh = int(riichienv.calculate_shanten(h136))
-    if sh < 0:
-        return sh, set(), 0
-    in_hand = set(h136)
-    eff = set()
-    rem_total = 0
-    for t34 in range(34):
-        rem = 4 - visible_cnt[t34]
-        if rem <= 0:
-            continue
-        cand_tid = next((t34 * 4 + k for k in range(4) if (t34 * 4 + k) not in in_hand), -1)
-        if cand_tid < 0:
-            continue
-        if int(riichienv.calculate_shanten(h136 + [cand_tid])) < sh:
-            eff.add(t34)
-            rem_total += rem
-    return sh, eff, rem_total
+    counts = [0] * 34
+    for tid in h136:
+        counts[tid // 4] += 1
+    key = tuple(counts)
+    cached = cache.get(key) if cache is not None else None
+    if cached is None:
+        sh = shanten_cache.get(key) if shanten_cache is not None else None
+        if sh is None:
+            sh = int(riichienv.calculate_shanten(h136))
+            if shanten_cache is not None:
+                shanten_cache[key] = sh
+        if sh < 0 or (waits_only and sh != 0):
+            return sh, set(), 0
+        # _hand_to_136 assigns consecutive copies starting at zero.
+        effective = frozenset(
+            t for t, count in enumerate(counts)
+            if count < 4 and int(riichienv.calculate_shanten(h136 + [4 * t + count])) < sh
+        )
+        if cache is not None:
+            cache[key] = (sh, effective)
+    else:
+        sh, effective = cached
+        if waits_only and sh != 0:
+            return sh, set(), 0
+    live = {t for t in effective if visible_cnt[t] < 4}
+    return sh, live, sum(4 - visible_cnt[t] for t in live)
 
 
 def _tile_hazard_against_riichi(pai: str, genbutsu: set, visible_cnt: List[int]) -> float:
@@ -483,10 +496,19 @@ def compute_kyoku_luck(
             if hands[s]:
                 hands[s].pop()
 
+    hand_cache: Dict[Tuple[int, ...], Tuple[int, frozenset[int]]] = {}
+    # A tenpai check can know shanten before a draw needs the full effective set.
+    shanten_cache: Dict[Tuple[int, ...], int] = {}
+
+    def _ukeire(hand, *, waits_only=False):
+        return _ukeire_for_hand(
+            hand, visible_cnt, cache=hand_cache, shanten_cache=shanten_cache, waits_only=waits_only,
+        )
+
     def _true_waits_for_hand(h_list: List[str]) -> Tuple[set, int, int]:
         if len(h_list) % 3 != 1:
             return set(), 0, 0
-        sh, eff_set, w_vis = _ukeire_for_hand(h_list, visible_cnt)
+        sh, eff_set, w_vis = _ukeire(h_list, waits_only=True)
         if sh != 0 or not eff_set:
             return set(), 0, 0
         w_real = sum(max(0, unseen_wall[idx]) for idx in eff_set if 0 <= idx < 34)
@@ -508,8 +530,10 @@ def compute_kyoku_luck(
             dora_markers = [dm]
             _consume_wall(dm)
             _add_vis(dm)
-            h136 = _hand_to_136(hands[seat])
-            init_shanten = int(riichienv.calculate_shanten(h136)) if h136 else 3
+            if _hand_to_136(hands[seat]):
+                init_shanten, _, _ = _ukeire(hands[seat], waits_only=True)
+            else:
+                init_shanten = 3
             if init_shanten == 0:
                 tenpai_turn = 0
                 _, tenpai_vis_waits, tenpai_live_waits = _true_waits_for_hand(hands[seat])
@@ -528,7 +552,7 @@ def compute_kyoku_luck(
             live_left = max(0, live_left - 1)
             opp_turns[a] += 1
             if a == seat and len(hands[seat]) % 3 == 1:
-                sh_b, eff_set, u_rem = _ukeire_for_hand(hands[seat], visible_cnt)
+                sh_b, eff_set, u_rem = _ukeire(hands[seat])
                 any_opp_r = any(riichi_declared[o] for o in range(4) if o != seat)
                 if sh_b >= 1 and not (any_opp_r and sh_b >= 2) and eff_set:
                     r_unseen = max(14, live_left + 1 + 39)

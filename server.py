@@ -14,7 +14,8 @@ import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
-from typing import Dict, List, Optional
+from concurrent.futures import CancelledError
+from typing import Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -38,7 +39,7 @@ from board_utils import (
     rotate_kyoku_state,
     sort_tile_key,
 )
-from intent_analyzer import compute_discard_ukeire, count_visible_tiles
+from intent_analyzer import compute_discard_comparison, compute_discard_ukeire, count_visible_tiles
 from mortal_engine import (
     DIFFICULTY_PRESETS,
     MortalModel,
@@ -59,7 +60,7 @@ from review_paipu import evaluate_all_seats, load_paipu_bytes, round_label
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
-APP_VERSION = "3.9.1"
+APP_VERSION = "4.0.0"
 
 
 def _normalize_diffs(diffs: List[str]) -> List[str]:
@@ -128,9 +129,13 @@ class GameSession:
         self._undo_stack: List[dict] = []
         self._match_uid: str = f"dojo_{self.seed}_{uuid.uuid4().hex[:6]}"
         self._full_review_cache: Optional[dict] = None
+        self._state_version = 0
         self._init_env_unlocked(fast_only=False)
 
     def _init_env_unlocked(self, fast_only: bool = False):
+        self._state_version += 1
+        self._eval_cache: Optional[Tuple[int, int, dict]] = None
+        self._ui_cache = None
         self.replay_steps: List[Dict[str, int]] = []
         self.env = riichienv.RiichiEnv(game_mode=self.game_mode, seed=self.seed)
         self.obs_map = self.env.reset(**self.init_state) if self.init_state else self.env.reset()
@@ -180,10 +185,13 @@ class GameSession:
         q_all = res["q_all"]
         mask = res["mask"]
         best_q = res["best_q"]
-        if 0 <= chosen_idx < len(q_all) and mask[chosen_idx]:
-            chosen_q = float(q_all[chosen_idx])
-        else:
-            chosen_q = best_q
+        limit = min(len(mask), len(q_all))
+        if not (0 <= chosen_idx < limit and mask[chosen_idx]):
+            alternate = {4: 34, 13: 35, 22: 36, 34: 4, 35: 13, 36: 22}.get(chosen_idx)
+            if alternate is None or alternate >= limit or not mask[alternate]:
+                return
+            chosen_idx = alternate
+        chosen_q = float(q_all[chosen_idx])
         q_loss = max(0.0, best_q - chosen_q)
         capped_loss = min(q_loss, 2.2)
         w = decision_leverage_weight(q_all, mask, res.get("num_legal", 0))
@@ -267,8 +275,12 @@ class GameSession:
         self.replay_steps.append(step_rec)
         self.obs_map = self.env.step(actions)
         self._step_id += 1
+        self._state_version += 1
+        self._full_review_cache = None
+        self._eval_cache = None
+        self._ui_cache = None
 
-    def _replay_steps_unlocked(self, steps: List[Dict[str, int]]):
+    def _replay_steps_unlocked(self, steps: List[Dict[str, int]], *, undo: bool = False):
         total = len(steps)
         for idx_s, sr in enumerate(steps):
             if self.env.done():
@@ -284,15 +296,15 @@ class GameSession:
                 actions[p] = la[act_idx]
             self._step_env(actions)
             self._sync_all_present(fast_only=(idx_s < total - 1))
-            self._process_new_log_events()
-            if self.pending_round_summary is not None and idx_s < total - 1:
-                self.pending_round_summary = None
+            historical = undo or idx_s < total - 1
+            if self._process_new_log_events(skip_ratings=historical) and historical:
+                self._advance_round_unlocked()
 
     def replay_from_steps(self, steps: List[Dict[str, int]]):
         """Deterministically fast-forward this session to an exported exact turn."""
         with self.lock:
             self._replay_steps_unlocked(steps)
-            return self.get_ui_state()
+            return self._get_ui_state_unlocked()
 
     def _push_undo_snapshot(self):
         ev = self._round_eval
@@ -324,7 +336,7 @@ class GameSession:
 
             self._init_env_unlocked(fast_only=bool(target_steps))
             if target_steps:
-                self._replay_steps_unlocked(target_steps)
+                self._replay_steps_unlocked(target_steps, undo=True)
             self._sync_all_present(fast_only=False)
 
             self.pending_round_summary = None
@@ -333,7 +345,7 @@ class GameSession:
             self._round_eval = snap["round_eval"]
             self._human_match_eval = snap["human_match_eval"]
             self._match_eval = snap["match_eval"]
-            return self.get_ui_state()
+            return self._get_ui_state_unlocked()
 
     def _sync_player(self, p: int, obs, fast_only: bool = False):
         if self._synced_step[p] == self._step_id:
@@ -347,7 +359,7 @@ class GameSession:
         for p, obs in self.obs_map.items():
             self._sync_player(p, obs, fast_only=fast_only)
 
-    def _process_new_log_events(self) -> bool:
+    def _process_new_log_events(self, *, skip_ratings: bool = False) -> bool:
         """Process new events from env.mjai_log. Returns True if a round just ended."""
         log = self.env.mjai_log
         if self.mjai_cursor >= len(log):
@@ -434,7 +446,9 @@ class GameSession:
                 total_deltas = list(ryu_ev.get("deltas", [0, 0, 0, 0]))
 
             new_scores = [snap["scores"][i] + total_deltas[i] for i in range(4)]
-            ratings = self._compute_round_ratings(kyoku_slice, snap, hora_evs, total_deltas, ura_markers)
+            ratings = None if skip_ratings else self._compute_round_ratings(
+                kyoku_slice, snap, hora_evs, total_deltas, ura_markers
+            )
             order = self._ui_order()
             self._round_eval = self._make_empty_round_eval()
             self.pending_round_summary = {
@@ -503,7 +517,10 @@ class GameSession:
                     continue
                 res = self.model.evaluate_state(self.states[p], p, self.difficulties[p])
                 self._record_eval(p, res, res["chosen_idx"])
-                actions[p] = match_idx_to_legal(legal_p, res["chosen_idx"], obs=obs, state=self.states[p], actor=p)
+                actions[p] = match_idx_to_legal(
+                    legal_p, res["chosen_idx"], kan_tile_idx=res.get("kan_tile_idx"),
+                    obs=obs, state=self.states[p], actor=p,
+                )
             self._step_env(actions)
             self._sync_all_present()
             new_evs = self.env.mjai_log[log_before:]
@@ -516,7 +533,7 @@ class GameSession:
     def step_one_bot(self):
         with self.lock:
             self._step_one_bot_unlocked()
-            return self.get_ui_state()
+            return self._get_ui_state_unlocked()
 
     def apply_human_action(self, action_idx: int):
         with self.lock:
@@ -526,7 +543,7 @@ class GameSession:
             if self.env.done():
                 raise HTTPException(status_code=400, detail="对局已结束")
             if h not in self.obs_map:
-                return self.get_ui_state()
+                return self._get_ui_state_unlocked()
 
             self._sync_all_present()
             obs_h = self.obs_map[h]
@@ -539,7 +556,7 @@ class GameSession:
             chosen_act = legal_h[action_idx]
             if len(legal_h) > 1:
                 try:
-                    human_res = self.model.evaluate_state(self.states[h], h, "konten")
+                    human_res = self._human_eval_unlocked(h)
                     human_idx = riichienv_action_to_mortal_idx(chosen_act)
                     self._record_eval(h, human_res, human_idx)
                 except Exception:
@@ -555,29 +572,43 @@ class GameSession:
                     continue
                 res = self.model.evaluate_state(self.states[p], p, self.difficulties[p])
                 self._record_eval(p, res, res["chosen_idx"])
-                actions[p] = match_idx_to_legal(legal_p, res["chosen_idx"], obs=obs, state=self.states[p], actor=p)
+                actions[p] = match_idx_to_legal(
+                    legal_p, res["chosen_idx"], kan_tile_idx=res.get("kan_tile_idx"),
+                    obs=obs, state=self.states[p], actor=p,
+                )
 
             self._step_env(actions)
             self._sync_all_present()
             self._process_new_log_events()
-            return self.get_ui_state()
+            return self._get_ui_state_unlocked()
+
+    def _advance_round_unlocked(self):
+        self.pending_round_summary = None
+        if self._pending_next_kyoku_idx is not None:
+            self.kyoku_start_idx = self._pending_next_kyoku_idx
+            self._round_flags = {"riichi": False, "call": False}
+            self.human_stats["rounds"] += 1
+        self._pending_round_end_idx = None
+        self._pending_next_kyoku_idx = None
 
     def continue_next_round(self):
         with self.lock:
-            self.pending_round_summary = None
-            if self._pending_next_kyoku_idx is not None:
-                self.kyoku_start_idx = self._pending_next_kyoku_idx
-                self._round_flags = {"riichi": False, "call": False}
-                self.human_stats["rounds"] += 1
-            self._pending_round_end_idx = None
-            self._pending_next_kyoku_idx = None
+            if self.pending_round_summary is None:
+                return self._get_ui_state_unlocked()
+            self._advance_round_unlocked()
             self._undo_stack.clear()
-            return self.get_ui_state()
+            return self._get_ui_state_unlocked()
+
+    def _human_eval_unlocked(self, seat: int) -> dict:
+        if self._eval_cache is None or self._eval_cache[:2] != (self._step_id, seat):
+            res = self.model.evaluate_state(self.states[seat], seat, "konten")
+            self._eval_cache = (self._step_id, seat, res)
+        return self._eval_cache[2]
 
     def get_mortal_hint(self):
         with self.lock:
             h = self.human_seat
-            if self.env.done() or h not in self.obs_map:
+            if self.pending_round_summary is not None or self.env.done() or h not in self.obs_map:
                 return {"available": False, "top": []}
             self._sync_player(h, self.obs_map[h])
             legal_h = self.obs_map[h].legal_actions()
@@ -594,7 +625,7 @@ class GameSession:
                     "top": top,
                 }
                 return self.last_hint
-            res = self.model.evaluate_state(self.states[h], h, "konten")
+            res = self._human_eval_unlocked(h)
             cands = res.get("candidates") or res["top"]
             if any(c.get("mjai", {}).get("type") == "reach" for c in cands):
                 kyoku_slice = self.env.mjai_log[self.kyoku_start_idx :]
@@ -616,17 +647,22 @@ class GameSession:
     def set_difficulties(self, diffs: List[str]):
         with self.lock:
             self._apply_difficulties_unlocked(diffs)
-            return self.get_ui_state()
+            return self._get_ui_state_unlocked()
 
     def get_ui_state(self) -> dict:
+        with self.lock:
+            return self._get_ui_state_unlocked()
+
+    def _get_ui_state_unlocked(self) -> dict:
         h = self.human_seat
         order = self._ui_order()
-        log = self.env.mjai_log
-        if self.pending_round_summary is not None and self._pending_round_end_idx is not None:
-            kyoku_evs = log[self.kyoku_start_idx : self._pending_round_end_idx + 1]
-        else:
-            kyoku_evs = log[self.kyoku_start_idx:]
-        snap = reconstruct_kyoku_state(kyoku_evs)
+        key = (self._step_id, self.kyoku_start_idx, self._pending_round_end_idx)
+        if self._ui_cache is None or self._ui_cache[0] != key:
+            end = self._pending_round_end_idx
+            kyoku_evs = self.env.mjai_log[self.kyoku_start_idx : end + 1 if end is not None else None]
+            snap = reconstruct_kyoku_state(kyoku_evs)
+            self._ui_cache = (key, kyoku_evs, snap, compute_ron_tiles(self.env, h))
+        _, kyoku_evs, snap, ron_tiles = self._ui_cache
         rot = rotate_kyoku_state(snap, h)
 
         human_hand = rot["human_hand"]
@@ -737,7 +773,7 @@ class GameSession:
             game_over_info = {
                 "match_uid": self._match_uid,
                 "standings": standings,
-                "human_stats": self.human_stats,
+                "human_stats": dict(self.human_stats),
             }
 
         ui_diffs = self._ui_diffs()
@@ -779,7 +815,7 @@ class GameSession:
             "game_over": game_over_info,
             "hint": self.last_hint,
             "hidden_hands": extract_hidden_hands(self.env, h),
-            "ron_tiles": compute_ron_tiles(self.env, h),
+            "ron_tiles": ron_tiles,
             "can_undo": len(self._undo_stack) > 0,
             "auto_riichi_tsumogiri": self.auto_riichi_tsumogiri,
             "replay": {
@@ -788,19 +824,22 @@ class GameSession:
                 "difficulties": ui_diffs,
                 "pov_seat": h,
                 "init_state": self.init_state,
-                "steps": self.replay_steps,
+                "steps": list(self.replay_steps),
             },
         }
 
     def export_full_game_mjai(self) -> dict:
         """Export the full live-play match as a `dojo_mjai` dict compatible with `review_paipu.py`."""
         with self.lock:
-            all_evs = list(self.env.mjai_log)
-            final_scores = [int(x) for x in self.env.scores()]
-            names = list(self.names)
-            human_seat = self.human_seat
-            game_mode = self.game_mode
-            match_uid = self._match_uid
+            return self._export_full_game_mjai_unlocked()
+
+    def _export_full_game_mjai_unlocked(self) -> dict:
+        all_evs = list(self.env.mjai_log)
+        final_scores = [int(x) for x in self.env.scores()]
+        names = list(self.names)
+        human_seat = self.human_seat
+        game_mode = self.game_mode
+        match_uid = self._match_uid
 
         bakaze_map = {"E": 0, "S": 1, "W": 2, "N": 3}
         raw_rounds: List[List[dict]] = []
@@ -909,13 +948,15 @@ async def _response_headers_middleware(request: Request, call_next):
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 _session: Optional[GameSession] = None
+_session_lock = threading.Lock()
 
 
 def get_session() -> GameSession:
     global _session
-    if _session is None:
-        _session = GameSession("4p-red-half", ["saint", "saint", "saint"])
-    return _session
+    with _session_lock:
+        if _session is None:
+            _session = GameSession("4p-red-half", ["saint", "saint", "saint"])
+        return _session
 
 
 class NewGameReq(BaseModel):
@@ -935,6 +976,12 @@ class DiffReq(BaseModel):
 class PuzzleReq(BaseModel):
     stage: str = "all"
     num_choices: int = 4
+
+
+class ExplainDiffReq(BaseModel):
+    board: dict
+    ai_pai: str
+    user_pai: str
 
 
 class ImportGameReq(BaseModel):
@@ -1067,8 +1114,10 @@ def api_state():
 @app.post("/api/new_game")
 def api_new_game(req: NewGameReq):
     global _session
-    _session = GameSession(req.game_mode, req.difficulties, req.auto_riichi_tsumogiri)
-    return _session.get_ui_state()
+    sess = GameSession(req.game_mode, req.difficulties, req.auto_riichi_tsumogiri)
+    with _session_lock:
+        _session = sess
+    return sess.get_ui_state()
 
 
 @app.post("/api/action")
@@ -1103,7 +1152,18 @@ def api_set_difficulty(req: DiffReq):
 
 @app.post("/api/puzzle")
 def api_puzzle(req: PuzzleReq):
-    return get_puzzle_bank().get_puzzle(req.stage, req.num_choices)
+    try:
+        return get_puzzle_bank().get_puzzle(req.stage, req.num_choices)
+    except CancelledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/puzzle_explain_diff")
+def api_puzzle_explain_diff(req: ExplainDiffReq):
+    try:
+        return compute_discard_comparison(req.board, req.ai_pai, req.user_pai)
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=400, detail=f"无效牌面或切牌：{exc}") from exc
 
 
 @app.get("/api/puzzle_analysis/{puzzle_id}")
@@ -1141,7 +1201,8 @@ def api_import_game(req: ImportGameReq):
         init_state=req.init_state,
     )
     state = sess.replay_from_steps(req.steps)
-    _session = sess
+    with _session_lock:
+        _session = sess
     return state
 
 
@@ -1202,22 +1263,29 @@ def api_review_all_seats(req: ReviewPaipuReq):
 @app.post("/api/review_current_play")
 def api_review_current_play():
     sess = get_session()
-    if not sess.env.done():
-        raise HTTPException(status_code=400, detail="当前对局尚未终局")
-    if sess._full_review_cache is not None:
-        return sess._full_review_cache
+    with sess.lock:
+        if not sess.env.done():
+            raise HTTPException(status_code=400, detail="当前对局尚未终局")
+        if sess._full_review_cache is not None:
+            return sess._full_review_cache
+        version = sess._state_version
+        payload = sess._export_full_game_mjai_unlocked()
+        match_uid, human_seat = sess._match_uid, sess.human_seat
     try:
-        payload = sess.export_full_game_mjai()
         if not payload.get("rounds"):
             raise ValueError("对局记录为空")
         raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         res, _ = _review_and_archive_paipu(
             raw_bytes,
-            source_uuid=sess._match_uid,
+            source_uuid=match_uid,
             source="dojo",
-            pov_override=sess.human_seat,
+            pov_override=human_seat,
         )
-        sess._full_review_cache = res
+        with _session_lock:
+            if _session is sess:
+                with sess.lock:
+                    if sess._state_version == version:
+                        sess._full_review_cache = res
         return res
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"终局四家复盘失败：{exc}")
@@ -1345,6 +1413,7 @@ def api_paipu_open_majsoul(req: OpenSavedMajsoulReq):
     job = {
         "job_id": jid,
         "paipu_id": pid,
+        "game": game,
         "mode": req.mode if req.mode in ("puzzle", "mistakes", "play") else "mistakes",
         "pov_seat": int(s_rec["seat"]) % 4,
         "player_name": s_rec.get("name") or "",
@@ -1376,6 +1445,7 @@ def api_majsoul_import_job(req: MajsoulImportJobReq):
     job = {
         "job_id": jid,
         "paipu_id": pid,
+        "game": game,
         "mode": req.mode if req.mode in ("puzzle", "mistakes", "play") else "puzzle",
         "pov_seat": int(req.pov_seat) % 4,
         "player_name": req.player_name or "",
@@ -1416,7 +1486,7 @@ def api_majsoul_load_turn(req: MajsoulLoadTurnReq):
     global _session
     with _import_lock:
         job = _import_jobs.get(req.job_id)
-        game = _paipu_cache.get(job["paipu_id"]) if job else None
+        game = job["game"] if job else None
     if not job or not game:
         raise HTTPException(status_code=404, detail="导入任务或牌谱缓存已过期，请从雀魂重新点开导入")
     items = job["items"]
@@ -1461,7 +1531,8 @@ def api_majsoul_load_turn(req: MajsoulLoadTurnReq):
             init_state=spec["init_state"],
         )
         state = sess.replay_from_steps(spec["steps"])
-        _session = sess
+        with _session_lock:
+            _session = sess
         state["majsoul_meta"] = meta
         return state
 

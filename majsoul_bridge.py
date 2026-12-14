@@ -59,7 +59,7 @@ def tid_to_mjai(tid: int) -> str:
 
 def _find_pass_idx(obs) -> Optional[Tuple[int, Any]]:
     for idx, a in enumerate(obs.legal_actions()):
-        if a.action_type == ActionType.Pass:
+        if a.action_type == ActionType.PASS:
             return idx, a
     return None
 
@@ -73,42 +73,42 @@ def _find_action_idx_for_ev(obs, ev: dict) -> Optional[Tuple[int, Any]]:
     legal = obs.legal_actions()
     if et == "reach":
         for idx, a in enumerate(legal):
-            if a.action_type == ActionType.Riichi:
+            if a.action_type == ActionType.RIICHI:
                 return idx, a
         return None
     if et == "dahai":
         pai = ev["pai"]
         for idx, a in enumerate(legal):
-            if a.action_type == ActionType.Discard and tid_to_mjai(a.tile) == pai:
+            if a.action_type == ActionType.DISCARD and tid_to_mjai(a.tile) == pai:
                 return idx, a
         return None
     if et == "chi":
         cons = sorted(ev["consumed"])
         for idx, a in enumerate(legal):
-            if a.action_type == ActionType.Chi and sorted(tid_to_mjai(t) for t in a.consume_tiles) == cons:
+            if a.action_type == ActionType.CHI and sorted(tid_to_mjai(t) for t in a.consume_tiles) == cons:
                 return idx, a
         return None
     if et == "pon":
         cons = sorted(ev["consumed"])
         for idx, a in enumerate(legal):
-            if a.action_type == ActionType.Pon and sorted(tid_to_mjai(t) for t in a.consume_tiles) == cons:
+            if a.action_type == ActionType.PON and sorted(tid_to_mjai(t) for t in a.consume_tiles) == cons:
                 return idx, a
         return None
     if et == "daiminkan":
         for idx, a in enumerate(legal):
-            if a.action_type == ActionType.Daiminkan:
+            if a.action_type == ActionType.DAIMINKAN:
                 return idx, a
         return None
     if et == "ankan":
         cons = sorted(ev["consumed"])
         for idx, a in enumerate(legal):
-            if a.action_type == ActionType.Ankan and sorted(tid_to_mjai(t) for t in a.consume_tiles) == cons:
+            if a.action_type == ActionType.ANKAN and sorted(tid_to_mjai(t) for t in a.consume_tiles) == cons:
                 return idx, a
         return None
     if et == "kakan":
         pai = ev["pai"]
         for idx, a in enumerate(legal):
-            if a.action_type == ActionType.Kakan and tid_to_mjai(a.tile) == pai:
+            if a.action_type == ActionType.KAKAN and tid_to_mjai(a.tile) == pai:
                 return idx, a
         return None
     return None
@@ -144,13 +144,17 @@ def _mjai_to_tid(pai: str, used: set) -> int:
     raise ValueError(f"数牌数量超限: {pai}")
 
 
+def _first_int(*values) -> int:
+    return next((int(value) for value in values if value is not None), 0)
+
+
 def _synthesize_wall_from_events(rd: dict) -> List[int]:
     """Synthesize a valid 136-tile riichienv wall from Tenhou/MJAI round events (when raw paishan is absent)."""
     evs = rd.get("events") or []
     if not evs or evs[0].get("type") != "start_kyoku":
         raise ValueError("该牌谱缺少开局事件，无法还原盘面")
     sk = evs[0]
-    oya = int(rd.get("oya", 0))
+    oya = _first_int(rd.get("oya"), sk.get("oya"))
     tehais = sk.get("tehais") or [[], [], [], []]
     wall: List[Optional[int]] = [None] * 136
     used: set = set()
@@ -240,11 +244,14 @@ def build_majsoul_replay_spec(
         wall = paishan_to_wall_ids(ps_str)
     else:
         wall = _synthesize_wall_from_events(rd)
-    oya = int(rd.get("oya", 0))
-    round_wind = int(rd.get("round_wind", 0))
+    evs = rd.get("events") or []
+    sk = evs[0] if evs else {}
+    oya = _first_int(rd.get("oya"), sk.get("oya"))
+    wind = {"E": 0, "S": 1, "W": 2, "N": 3}.get(sk.get("bakaze"))
+    round_wind = _first_int(rd.get("round_wind"), rd.get("chang"), wind)
     scores = [int(x) for x in rd.get("scores_start", [25000, 25000, 25000, 25000])]
-    honba = int(rd.get("honba", 0))
-    kyotaku = int(rd.get("kyotaku", 0))
+    honba = _first_int(rd.get("honba"), rd.get("ben"), sk.get("honba"))
+    kyotaku = _first_int(rd.get("kyotaku"), rd.get("liqibang"), sk.get("kyotaku"))
     pov = int(pov_seat) % 4
 
     mode = game_mode if game_mode in ("4p-red-half", "4p-red-east") else "4p-red-half"
@@ -258,7 +265,6 @@ def build_majsoul_replay_spec(
         kyotaku=kyotaku,
     )
 
-    evs = rd["events"]
     stop_idx = max(1, min(int(ev_idx), len(evs)))
     steps: List[Dict[str, int]] = []
     normal_draws = 0  # count non-rinshan draws after oya's initial 14th tile (index 52)
@@ -353,7 +359,7 @@ def build_majsoul_replay_spec(
     }
     return {
         "seed": 0,
-        "game_mode": "4p-red-half",
+        "game_mode": mode,
         "pov_seat": pov,
         "init_state": init_state,
         "steps": steps,
