@@ -669,6 +669,31 @@ class MortalModel:
             self.brain.to(self.device)
             self.dqn.to(self.device)
 
+        if self.is_mps:
+            try:
+                self._check_mps_inference()
+            except Exception as exc:
+                self.device = torch.device("cpu")
+                self.is_cuda = False
+                self.is_mps = False
+                self.hw_profile.update({
+                    "batch_rounds": 8,
+                    "prefetch_depth": 2,
+                    "rollout_chunk_cap": 90,
+                })
+                self.use_amp = False
+                self.amp_dtype = torch.float32
+                req_t = os.environ.get("MORTAL_CPU_THREADS", "").strip()
+                if req_t.isdigit() and int(req_t) > 0:
+                    torch.set_num_threads(int(req_t))
+                else:
+                    opt_t = min(12, max(4, n_cpu // 2)) if n_cpu >= 12 else n_cpu
+                    torch.set_num_threads(opt_t)
+                self.device_label = f"CPU (FP32, {torch.get_num_threads()} 线程)"
+                self.brain.to(self.device)
+                self.dqn.to(self.device)
+                print(f"[Mortal-S42] MPS 自检失败，已回退 CPU：{exc}", flush=True)
+
         if self.is_cuda:
             if os.environ.get("MORTAL_NO_CUDAGRAPH", "").strip() != "1":
                 threading.Thread(
@@ -682,6 +707,12 @@ class MortalModel:
                 self._forward_q_cpu(dummy_obs, dummy_mask)
 
         print(f"[Mortal-S42] 模型已就绪 -> {self.device_label} (Rust v4 并行编码: {self._enc_workers} 线程)", flush=True)
+
+    def _check_mps_inference(self):
+        obs = torch.zeros((1, OBS_CHANNELS, OBS_WIDTH), dtype=torch.float32, device=self.device)
+        mask = torch.ones((1, ACTION_SPACE), dtype=torch.bool, device=self.device)
+        with torch.inference_mode():
+            self._forward_module(obs, mask).cpu()
 
     def _forward_module(self, obs_t: Tensor, mask_t: Tensor) -> Tensor:
         if self.pure_bf16:
